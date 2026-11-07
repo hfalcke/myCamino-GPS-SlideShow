@@ -5,9 +5,9 @@ from __future__ import annotations
 from datetime import date
 
 
-APP_VERSION = "0.9.5"
-APP_BUNDLE_VERSION = "0.9.5"
-APP_RELEASE_DATE = "2026-10-03"
+APP_VERSION = "0.9.6"
+APP_BUNDLE_VERSION = "0.9.6"
+APP_RELEASE_DATE = "2026-11-07"
 
 
 def release_date() -> date:
