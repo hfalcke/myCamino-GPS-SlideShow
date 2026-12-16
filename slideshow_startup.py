@@ -13,10 +13,10 @@ from slideshow_control_format import split_disabled_control_line
 from track_map_layout_utils import time_lapse_track_map_name
 
 
-STARTUP_CACHE_VERSION = 2
+STARTUP_CACHE_VERSION = 3
 ALGORITHM_VERSIONS = [TRACK_FINGERPRINT_VERSION, PROCESSING_INPUT_FINGERPRINT_VERSION, MAP_CONTENT_VERSION]
-PRESENTATION_REFRESH_VERSION = 3
-PRESENTATION_KEYS = ("track_type", "hidden", "stage_number", "track_id", "internal_id", "display_track_number", "source_table_position")
+PRESENTATION_REFRESH_VERSION = 6
+PRESENTATION_KEYS = ("track_type", "hidden", "count", "stage_number", "track_id", "internal_id", "display_track_number", "source_table_position")
 PROCESSING_OPTIONS = (
     "sort_original", "sort_date", "sort_distance", "remove_prefix", "gpx_threshold_distance",
     "gpx_threshold_accuracy", "gpx_horizontal_smoothing_distance", "gpx_elevation_smoothing_distance",
@@ -49,10 +49,11 @@ def prepared_track_hint(context, source_signature):
         return None
     keys = ("table_number", "track_plot_image_filename", "track_plot_time_lapse_image_filename",
             "track_data_sidecar", "track_data_fingerprint", "track_geometry_fingerprint", *PRESENTATION_KEYS,
-            "segment_count")
+            "segment_count", "track_extent_mercator", "has_absolute_time", "start_time", "end_time")
     directory = Path(context["output_dir"])
     return {
         "source": source_signature,
+        "presentation_version": PRESENTATION_REFRESH_VERSION,
         "directory": str(directory.resolve(strict=False)),
         "output_base": context["output_base"],
         "processing": context["args"].adventure_processing_parameters,
@@ -61,7 +62,9 @@ def prepared_track_hint(context, source_signature):
         "summary": file_signature(context["table_json_path"]),
         "derived_signatures": [file_signature(directory / track["track_data_sidecar"])
                                for track in context["tracks"] if track.get("track_data_sidecar")],
-        "context": {"tracks": [{key: track[key] for key in keys if key in track} for track in context["tracks"]],
+        "context": {"tracks": [{key: (track[key].isoformat() if key in {"start_time", "end_time"}
+                                    and hasattr(track[key], "isoformat") else track[key])
+                                for key in keys if key in track} for track in context["tracks"]],
                     "overview_metadata_path": (str(context["overview_metadata_path"])
                                                if context.get("overview_metadata_path") else None)},
     }
@@ -71,6 +74,7 @@ def prepared_hint_matches(hint, gpx, directory, options):
     try:
         return bool(
             hint and hint["source"] == file_signature(gpx)
+            and hint.get("presentation_version") == PRESENTATION_REFRESH_VERSION
             and hint["directory"] == str(Path(directory).resolve(strict=False))
             and hint["output_base"] == options.get("output_base")
             and hint["processing"] == options.get("adventure_processing_parameters")
@@ -146,9 +150,9 @@ def reuse_prepared_tracks(gpx, directory, options):
 
 
 def playback_control_lines(control_text, directory, *, include_hidden_tracks=False, tracks=None):
-    from slideshow_stages import filter_hidden_track_lines, parse_track_context
+    from slideshow_stages import filter_hidden_track_lines
     lines = str(control_text).splitlines()
-    if not any(parse_track_context(line) for line in lines):
+    if include_hidden_tracks and not any(line.lstrip().casefold().startswith(("#track:", "# #track:")) for line in lines):
         return lines
     if tracks is None:
         name = next((line.partition(":")[2].strip() for line in lines if line.startswith("#Overviewmap:")), "")
@@ -229,7 +233,7 @@ class StartupMetadataReader:
         if isinstance(data, dict):
             keys = ("version", "track_fingerprint", "track_data_fingerprint", "track_geometry_fingerprint",
                     "track_number", "map_content_version", "background_only", "source_track_geometry_fingerprints",
-                    "running_speed", "tracks", "overlay_track_types", "overlay_hidden_tracks", "overlay_track_internal_ids",
+                    "running_speed", "tracks", "overlay_track_types", "overlay_hidden_tracks", "overlay_count_tracks", "overlay_track_internal_ids",
                     "extent_mercator", "route_only_extent_mercator",
                     "stage_plan_version", "stage_members", "stage_included_member_ids", "stage_geometry_signature", *PRESENTATION_KEYS)
             projected = {key: data[key] for key in keys if key in data}
@@ -305,10 +309,7 @@ def validate_startup(gpx, control, directory, options, *, previous_key, extra_as
     timings = {}
 
     def check_dependencies(text, root, prepared, **kwargs):
-        from slideshow_stages import parse_track_context
-        if any(parse_track_context(line) for line in str(text).splitlines()):
-            prepared = {**prepared, "include_hidden_tracks": include_hidden_tracks}
-        return check(text, root, prepared, **kwargs)
+        return check(text, root, {**prepared, "include_hidden_tracks": include_hidden_tracks}, **kwargs)
 
     def measured(label, callback):
         started = time.perf_counter()

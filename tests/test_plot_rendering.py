@@ -8,6 +8,8 @@ import unittest
 import warnings
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -173,9 +175,10 @@ class HeadlessRenderingTests(unittest.TestCase):
             renderer, _snapshot = map_renderer(directory)
             diagnostics = {"x0": 1, "x1": 1, "y0": 2, "y1": 2}
             provider = contextily_provider(contextily, "esri")
-            renderer.cached_map_tile_urls = {provider_tile_url(provider, 1, 2, 3)}
-            self.assertEqual(renderer.missing_map_tile_count(contextily, diagnostics, 3, provider="esri"), 0)
-            self.assertEqual(renderer.missing_map_tile_count(contextily, diagnostics, 3, provider="osm"), 1)
+            url = provider_tile_url(provider, 1, 2, 3)
+            with patch("map_tile_cache.TileCache.is_fresh", side_effect=lambda candidate: candidate == url):
+                self.assertEqual(renderer.missing_map_tile_count(contextily, diagnostics, 3, provider="esri"), 0)
+                self.assertEqual(renderer.missing_map_tile_count(contextily, diagnostics, 3, provider="osm"), 1)
 
     def test_warm_disk_cache_uses_real_contextily_without_more_requests(self):
         from PIL import Image
@@ -194,7 +197,7 @@ class HeadlessRenderingTests(unittest.TestCase):
             export_summary_pdf(Path(directory) / "warm.pdf", snapshot, map_pages=renderer.write_pages)
             request.assert_not_called()
             messages = [str(call.args[0]) for call in renderer.progress.call_args_list]
-            self.assertTrue(any("using cached Esri" in message for message in messages))
+            self.assertTrue(any("assembling Esri" in message for message in messages))
 
     def test_shared_render_lock_serializes_jobs_and_allows_nested_rendering(self):
         entered, release, second = threading.Event(), threading.Event(), threading.Event()
@@ -227,6 +230,65 @@ class HeadlessRenderingTests(unittest.TestCase):
 
 
 class PDFOverviewZoomTests(unittest.TestCase):
+    def test_overview_axis_combines_elevations_from_the_plotted_tracks(self):
+        from GPXEditor import TrackRecord
+
+        with tempfile.TemporaryDirectory() as directory:
+            renderer, _ = map_renderer(directory)
+            first = renderer.tracks[0]
+            second = TrackRecord(2, deepcopy(first.element), metrics=dict(first.metrics), metrics_dirty=False)
+            original = deepcopy(renderer.processed_track(first))
+            shifted = deepcopy(original)
+            for point in shifted.points:
+                point.elevation_m += 1000
+            renderer.processed_track = lambda track: original if track is first else shifted
+            renderer.project_parameters["pdf.profile_y_span_mode"] = "maximum"
+            with patch("contextily.plotting.bounds2img", side_effect=fake_tiles):
+                figure = renderer.map_figure("overview", [first, second], "Overview")
+            profile = next(axis for axis in figure.axes if axis.get_label() == "report-profile")
+            self.assertEqual(profile.get_ylim(), (min(p.elevation_m for p in original.points),
+                                                   max(p.elevation_m for p in shifted.points)))
+            self.assertEqual(len(profile.lines), 2)
+            figure.clear()
+
+    def test_overview_map_fills_measured_area_without_stretching(self):
+        from gpx_pdf_layout import PAGE_SIDE, PAGE_VERTICAL
+
+        with tempfile.TemporaryDirectory() as directory:
+            renderer, _ = map_renderer(directory)
+            tracks = renderer.tracks
+            geometry = deepcopy(renderer.processed_track(tracks[0]))
+            renderer.processed_track = lambda _track: geometry
+            with patch("contextily.plotting.bounds2img", side_effect=fake_tiles):
+                for orientation in ("portrait", "landscape"):
+                    renderer.options = replace(renderer.options, orientation=orientation, language="de")
+                    for word in (False, True):
+                        size = renderer.report_page_inches()
+                        previous = None
+                        for profile in (True, False):
+                            page = renderer.overview_page(tracks, new_figure(figsize=size), word=word,
+                                                          elevation_profile=profile)
+                            figure = renderer.map_figure("overview", tracks, "Overview", word=word, page_layout=page)
+                            figure.canvas.draw()
+                            axis = next(axis for axis in figure.axes if axis.get_label() == "report-map")
+                            rect = axis.get_position()
+                            self.assertAlmostEqual(rect.width * size[0] * 72, size[0] * 72 - 2 * PAGE_SIDE)
+                            self.assertAlmostEqual(rect.height * size[1] * 72, page.map_height)
+                            x, y = axis.get_xlim(), axis.get_ylim()
+                            self.assertAlmostEqual((x[1] - x[0]) / (y[1] - y[0]),
+                                                   rect.width * size[0] / (rect.height * size[1]))
+                            self.assertGreaterEqual(rect.y0 * size[1] * 72, PAGE_VERTICAL - .01)
+                            self.assertIn("Esri", " ".join(text.get_text() for text in axis.texts))
+                            if previous is not None:
+                                self.assertGreater(page.map_height, previous)
+                            previous = page.map_height
+                            figure.clear()
+            for point in geometry.points:
+                point.elevation_m = None
+            page = renderer.overview_page(tracks, new_figure(figsize=size), word=True, elevation_profile=True)
+            self.assertEqual(page.profile_height, 0)
+            self.assertAlmostEqual(page.map_height, previous)
+
     def render(self, renderer, *, orientation="portrait", mode="overview"):
         size = (11.69, 8.27) if orientation == "landscape" else (8.27, 11.69)
         renderer.reuse_pdf_background = Mock(return_value=False)
@@ -260,7 +322,7 @@ class PDFOverviewZoomTests(unittest.TestCase):
                 segment = ET.SubElement(node, qname("trkseg"))
                 for latitude in (50.80 + index * .04, 50.84 + index * .04):
                     ET.SubElement(segment, qname("trkpt"), lat=str(latitude), lon="7.0")
-                renderer.tracks.append(TrackRecord(index + 1, node))
+                renderer.tracks.append(TrackRecord(index + 1, node, metrics={"length_km": 4.4}, metrics_dirty=False))
             renderer.overview_zoom_for_tracks = Mock(side_effect=AssertionError("live-document zoom heuristic"))
             for orientation in ("portrait", "landscape"):
                 with self.subTest(orientation=orientation):

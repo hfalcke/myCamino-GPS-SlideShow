@@ -66,7 +66,7 @@ class ControlFileHelpTests(unittest.TestCase):
         for code, description in gui.CONTROL_ROW_TYPE_DESCRIPTIONS.items():
             self.assertIn(f"{code}: {description}", text)
         for phrase in ("CTX means context", "#Track: internal_id=9", "permanent identifier",
-                       "GPX extensions", "not the table row", "Track Number, Stage number",
+                       "GPX extensions", "not the table row", "Sort Order, Stage Number",
                        "displayed Track ID", "not reused", "Press h", "question-mark button",
                        "#SET_TIME", "#REPEAT_UNTIL", "Cmd-Z / Shift-Cmd-Z"):
             self.assertIn(phrase, text)

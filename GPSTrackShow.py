@@ -24,7 +24,10 @@ from functools import lru_cache
 from types import MappingProxyType
 from adventure_parameters import normalize_speedometer_mode
 from track_name_utils import display_track_name, numbered_track_title
-from slideshow_stages import parse_track_context, filter_hidden_track_lines, normalize_track_start, track_control_start, track_identity
+from slideshow_stages import (
+    capture_datetime, control_media_datetime, explicit_media_members, filter_hidden_track_lines,
+    normalize_track_start, parse_track_context, track_control_start, track_identity, walker_time_position,
+)
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
@@ -70,8 +73,9 @@ from elevation_profile_cache import (
     elevation_profile_segments,
     elevation_profile_state_at_distance,
 )
-from map_overlay import map_uses_dynamic_overlays, overlay_track_presentation, placement_obstacle_points, scene_from_metadata
-from track_types import TYPE_MARKERS, TYPE_COLORS, normalize_track_type
+from map_overlay import (map_uses_dynamic_overlays, overlay_track_presentation, overlay_track_counts,
+                         placement_obstacle_points, scene_from_metadata)
+from track_types import TYPE_MARKERS, TYPE_COLORS, normalize_track_type, track_contributes
 from track_symbols import draw_cocoa_symbol
 from audio_playlist import (
     AUDIO_EXTENSIONS,
@@ -793,6 +797,7 @@ class StagePresentationCacheEntry:
     time_lapse_points: Optional[list[dict]] = None
     media_datetimes: Optional[dict[int, datetime]] = None
     media_queue: Optional[list[tuple[float, int, PhotoListEntry]]] = None
+    media_holds: Optional[dict] = None
     intro_clock_signature: Optional[tuple] = None
     intro_clock_values: tuple[Optional[tuple[int, int]], Optional[str]] = (None, None)
 
@@ -2187,18 +2192,8 @@ def parse_iso_datetime(value: object) -> Optional[datetime]:
 
 
 def parse_control_datetime(date_text: Optional[str], time_text: Optional[str], reference_time: Optional[datetime] = None) -> Optional[datetime]:
-    """Combine a '#Datum:' value and media HH:MM value for time-lapse use."""
-    clock = parse_clock_time(time_text)
-    if clock is None or not isinstance(date_text, str):
-        return None
-    date_part = date_text.partition(",")[2].strip() if "," in date_text else date_text.strip()
-    try:
-        result = datetime.strptime(f"{date_part} {clock[0]:02d}:{clock[1]:02d}", "%d.%m.%Y %H:%M")
-    except ValueError:
-        return None
-    if reference_time is not None and reference_time.tzinfo is not None:
-        return result.replace(tzinfo=reference_time.tzinfo)
-    return result
+    """Combine a control-file date and clock for time-lapse use."""
+    return control_media_datetime(date_text, time_text, reference_time)
 
 
 def align_datetime_timezone(value: datetime, reference_time: datetime) -> datetime:
@@ -3020,6 +3015,30 @@ def apply_walker_steering_datetime(
     return datetime.combine(chosen_date, chosen_time, tzinfo=base.tzinfo)
 
 
+def absolute_timeline_bounds(points):
+    if len(points) >= 2 and points[0].get("has_absolute_time") and points[-1].get("has_absolute_time"):
+        start, end = points[0].get("time"), points[-1].get("time")
+        if isinstance(start, datetime) and isinstance(end, datetime):
+            return start, end
+    return None
+
+
+def member_media_target(context, span, local_position, relation, *, infer):
+    """Keep authored relations authoritative; infer holds only in plain member runs."""
+    identity, authored = context
+    start, end = span[:2]
+    if authored in {"after", "adjacent_after"}:
+        return end, context
+    if authored != "route":
+        return start, context
+    if not infer:
+        return start + (local_position or 0.) * (end - start), None
+    if local_position is None:
+        return None, (identity, "stationary")
+    hold = (identity, relation) if relation in {"before", "after"} else None
+    return start + local_position * (end - start), hold
+
+
 def advance_time_lapse_progress(
     progress: float,
     elapsed_seconds: float,
@@ -3054,7 +3073,10 @@ def interpolate_timeline_state(points: list[dict], fraction: float) -> Optional[
             "lat": point["lat"],
             "lon": point["lon"],
             "time": point.get("time"),
-            "stage_distance_km": safe_float(point.get("cumulative_distance_km")) or 0.0,
+            "stage_distance_km": (safe_float(point.get("block_distance_km"))
+                                  if point.get("block_distance_km") is not None
+                                  else safe_float(point.get("cumulative_distance_km"))) or 0.0,
+            "journey_distance_km": safe_float(point.get("journey_distance_km")),
             "profile_distance_km": safe_float(point.get("profile_distance_km")),
             "elevation_m": safe_float(point.get("elevation_m")),
             "running_speed_kmh": safe_float(point.get("running_speed_kmh")),
@@ -3100,6 +3122,8 @@ def interpolate_timeline_state(points: list[dict], fraction: float) -> Optional[
     end_distance = safe_float(end.get("cumulative_distance_km"))
     if end_distance is None:
         end_distance = start_distance + haversine_km(start["lat"], start["lon"], end["lat"], end["lon"])
+    block_start = safe_float(start.get("block_distance_km"))
+    block_end = safe_float(end.get("block_distance_km"))
     start_elevation = safe_float(start.get("elevation_m"))
     end_elevation = safe_float(end.get("elevation_m"))
     if start_elevation is None:
@@ -3118,11 +3142,17 @@ def interpolate_timeline_state(points: list[dict], fraction: float) -> Optional[
         running_speed_kmh = start_speed if local < 0.5 else end_speed
     else:
         running_speed_kmh = start_speed + (end_speed - start_speed) * local
+    journey_start = safe_float(start.get("journey_distance_km"))
+    journey_end = safe_float(end.get("journey_distance_km"))
     return {
         "lat": start["lat"] + (end["lat"] - start["lat"]) * local,
         "lon": start["lon"] + (end["lon"] - start["lon"]) * local,
         "time": target_time,
-        "stage_distance_km": start_distance + (end_distance - start_distance) * local,
+        "stage_distance_km": (block_start + (block_end - block_start) * local
+                              if block_start is not None and block_end is not None
+                              else start_distance + (end_distance - start_distance) * local),
+        "journey_distance_km": (journey_start + (journey_end - journey_start) * local
+                                if journey_start is not None and journey_end is not None else None),
         "profile_distance_km": (float(start["profile_distance_km"]) +
             (float(end["profile_distance_km"]) - float(start["profile_distance_km"])) * local
             if start.get("profile_distance_km") is not None and end.get("profile_distance_km") is not None else None),
@@ -3263,7 +3293,7 @@ def photo_track_metrics(
         stage_km = selected["stage_km"]
         elevation_m = selected["elevation_m"]
     return format_time_lapse_metrics(
-        max(0.0, float(distance_before_stage_km)) + stage_km,
+        max(0.0, float(distance_before_stage_km)) + (stage_km if track_contributes(metadata) else 0.0),
         stage_km,
         elevation_m,
     )
@@ -4791,15 +4821,18 @@ if APPKIT_AVAILABLE:
                     tuple(round(float(value), 6) for value in scale_components),
                 )
                 if route_key != self.projected_highlight_key:
-                    grouped = []
+                    grouped, styles = [], []
                     current_segment = []
                     current_index = None
+                    current_member = None
                     for item in self.route_points:
                         segment_index = item.get("segment_index", 0)
                         if current_segment and segment_index != current_index:
                             grouped.append(current_segment)
+                            styles.append(current_member)
                             current_segment = []
                         current_index = segment_index
+                        current_member = item.get("member_id")
                         point = self.viewPointForLat_lon_imageRect_scale_(
                             item["lat"], item["lon"], image_rect, scale
                         )
@@ -4807,25 +4840,36 @@ if APPKIT_AVAILABLE:
                             current_segment.append((float(point[0]), float(point[1])))
                     if current_segment:
                         grouped.append(current_segment)
+                        styles.append(current_member)
                     self.projected_highlight_segments = adaptive_overview_segments(grouped)
+                    self.projected_highlight_members = tuple(styles)
                     self.projected_highlight_key = route_key
                 is_overview = scene_from_metadata(
                     self.map_metadata, show_header=False
                 ).stage_kind == "overview"
                 route_color = COLOR_NAMES["red"] if is_overview else self.route_color
                 line_width = max(float(self.route_width), bounds.size.width * 0.002)
-                for route in self.projected_highlight_segments:
+                overlay_metadata = self.map_metadata or {}
+                for index, route in enumerate(self.projected_highlight_segments):
                     if len(route) < 2:
                         continue
                     path = NSBezierPath.bezierPath()
                     configure_round_stroke(path)
+                    members = getattr(self, "projected_highlight_members", ())
+                    identity = members[index] if index < len(members) else None
+                    presentation = overlay_metadata.get("stage_member_data", {}).get(identity, overlay_metadata)
+                    stroke = route_color
+                    if not track_contributes(presentation):
+                        path.setLineDash_count_phase_([5., 4.], 2, 0.)
+                        if presentation.get("hidden"):
+                            stroke = (.67, .67, .67, 1.)
                     path.moveToPoint_(route[0])
                     for point in route[1:]:
                         path.lineToPoint_(point)
                     ns_color(COLOR_NAMES["black"]).setStroke()
                     path.setLineWidth_(line_width + max(2.0, line_width * 0.55))
                     path.stroke()
-                    ns_color(route_color).setStroke()
+                    ns_color(stroke).setStroke()
                     path.setLineWidth_(line_width)
                     path.stroke()
                 if is_overview and (
@@ -5788,12 +5832,16 @@ def colorized_profile_image(image, metadata, color):
             if metadata.get("stage_plan_version"):
                 types = metadata.get("profile_track_types", [])
                 hidden = metadata.get("profile_hidden_tracks", [])
+                counted = metadata.get("profile_count_tracks", [])
                 kind = types[segment_index] if segment_index < len(types) else "unassigned"
                 muted = hidden[segment_index] if segment_index < len(hidden) else False
                 palette = metadata.get("profile_type_colors", ())
                 ns_color((.67, .67, .67, 1.) if muted else type_route_color(kind, palette)).setStroke()
-                if muted:
+                if muted or (segment_index < len(counted) and not counted[segment_index]):
                     path.setLineDash_count_phase_([5., 4.], 2, 0.)
+            elif not track_contributes(metadata):
+                ns_color((.67, .67, .67, 1.) if metadata.get("hidden") else color).setStroke()
+                path.setLineDash_count_phase_([5., 4.], 2, 0.)
             for index, (distance, elevation) in enumerate(segment):
                 point = (left + (distance - x_min) / max(1e-9, x_max - x_min) * width,
                          bottom + (elevation - y_min) / max(1e-9, y_max - y_min) * height)
@@ -6334,10 +6382,12 @@ def create_startup_hint_overlay_image(
 
 
 def parse_clock_time(value: object) -> Optional[tuple[int, int]]:
-    """Parse a HH:MM time string."""
+    """Parse HH:MM or HH:MM:SS for the minute-resolution clock."""
     if not isinstance(value, str):
         return None
     cleaned = value.strip()
+    if re.fullmatch(r"[0-9]{2}:[0-9]{2}:[0-5][0-9]", cleaned):
+        cleaned = cleaned[:5]
     if len(cleaned) != 5 or cleaned[2] != ":":
         return None
     try:
@@ -7114,6 +7164,7 @@ def draw_overview_overlay(
     scene = scene_from_metadata(track_metadata, show_header=False)
     projected_segments: list[list[tuple[float, float]]] = []
     projected_hidden = []
+    projected_counted = []
     for segment_index, segment in enumerate(scene.segments):
         projected = []
         for point in segment:
@@ -7137,6 +7188,7 @@ def draw_overview_overlay(
             projected_segments.append(projected)
             _kind, hidden = overlay_track_presentation(track_metadata, segment_index, scene.stage_kind)
             projected_hidden.append(hidden)
+            projected_counted.append(overlay_track_counts(track_metadata, segment_index, scene.stage_kind))
 
     if scene.stage_kind != "media_stage":
         projected_segments = adaptive_overview_segments(projected_segments)
@@ -7167,7 +7219,7 @@ def draw_overview_overlay(
                 highlighted_segments.append(segment)
             path = NSBezierPath.bezierPath()
             configure_round_stroke(path)
-            if hidden:
+            if hidden or not projected_counted[segment_index]:
                 path.setLineDash_count_phase_([5., 4.], 2, 0.)
             path.moveToPoint_((segment[0][0], height - segment[0][1]))
             for pixel_x, pixel_y in segment[1:]:
@@ -7339,7 +7391,7 @@ def draw_dynamic_map_overlay(
     result = copy_image(image)
     width, height = image_size_tuple(result)
     projected_segments = []
-    for segment in scene.segments:
+    for index, segment in enumerate(scene.segments):
         projected = []
         for point in segment:
             try:
@@ -7351,12 +7403,12 @@ def draw_dynamic_map_overlay(
         if projected:
             if scene.stage_kind == "overview" or metadata.get("stage_plan_version"):
                 projected = simplify_display_path(projected)
-            projected_segments.append(projected)
+            projected_segments.append((index, projected))
 
     result.lockFocus()
     try:
         if scene.mode in {"line", "interpolated"}:
-            for index, segment in enumerate(projected_segments):
+            for index, segment in projected_segments:
                 excluded = metadata.get("overlay_excluded_tracks", [])
                 if index < len(excluded) and excluded[index]:
                     continue
@@ -7368,6 +7420,7 @@ def draw_dynamic_map_overlay(
                 configure_round_stroke(path)
                 if hidden:
                     route_color = (.67, .67, .67, 1.)
+                if hidden or not overlay_track_counts(metadata, index, scene.stage_kind):
                     path.setLineDash_count_phase_([5., 4.], 2, 0.)
                 path.moveToPoint_((segment[0][0], height - segment[0][1]))
                 for pixel_x, pixel_y in segment[1:]:
@@ -7380,7 +7433,7 @@ def draw_dynamic_map_overlay(
                 path.stroke()
 
         if scene.stage_kind == "media_stage" and scene.mode in {"dots", "interpolated"}:
-            for segment in projected_segments:
+            for _index, segment in projected_segments:
                 for pixel_x, pixel_y in segment:
                     draw_marker_at(
                         pixel_x,
@@ -7391,7 +7444,7 @@ def draw_dynamic_map_overlay(
                         COLOR_NAMES["white"],
                     )
         elif scene.mode == "line" and config.endpoint_size > 0 and scene.stage_kind == "gpx_track":
-            points = [point for segment in projected_segments for point in segment]
+            points = [point for _index, segment in projected_segments for point in segment]
             if points:
                 for pixel_x, pixel_y in (points[0], points[-1]):
                     draw_marker_at(
@@ -7609,7 +7662,7 @@ def try_read_plot_metadata(path: Path) -> Optional[dict]:
 
 def overview_hidden_track_policy(metadata, rows, include_hidden=False):
     """Filter real hidden routes without confusing block-gray presentation."""
-    if not isinstance(metadata, dict) or include_hidden:
+    if not isinstance(metadata, dict) or not rows:
         return metadata
     current = {track_identity(row): row for row in rows}
     identities = metadata.get("overlay_track_internal_ids")
@@ -7617,8 +7670,11 @@ def overview_hidden_track_policy(metadata, rows, include_hidden=False):
     if not identities:
         identities = [track_identity(row) for row in owners
                       for _ in range(int(current.get(track_identity(row), row).get("segment_count", 1)))]
-    excluded = {identity for identity, row in current.items() if row.get("hidden")}
-    result = {**metadata, "overlay_excluded_tracks": [identity in excluded for identity in identities]}
+    hidden = {identity for identity, row in current.items() if row.get("hidden")}
+    excluded = set() if include_hidden else hidden
+    result = {**metadata, "overlay_excluded_tracks": [identity in excluded for identity in identities],
+              "overlay_hidden_tracks": [identity in hidden for identity in identities],
+              "overlay_count_tracks": [current.get(identity, {}).get("count", True) for identity in identities]}
     labels = metadata.get("overview_dynamic_labels")
     if isinstance(labels, list):
         result["overview_dynamic_labels"] = [label for index, label in enumerate(labels)
@@ -7626,7 +7682,7 @@ def overview_hidden_track_policy(metadata, rows, include_hidden=False):
     return result
 
 
-def load_shared_stage_members(metadata, directory, current_rows=()):
+def load_shared_stage_members(metadata, directory, current_rows=(), *, include_hidden=None):
     """Load verified per-track payloads while retaining one shared map geometry."""
     combined = dict(metadata)
     included = set(metadata.get("stage_included_member_ids", []))
@@ -7640,9 +7696,12 @@ def load_shared_stage_members(metadata, directory, current_rows=()):
     ordered_members = sorted(enumerate(source_members), key=lambda item:
         (current.get(track_identity(item[1]), item[1]).get("source_table_position", item[0]), item[0]))
     for _position, row in ordered_members:
-        if track_identity(row) not in included:
-            continue
         updated_row = current.get(track_identity(row))
+        if include_hidden is not None and updated_row is not None:
+            if updated_row.get("hidden") and not include_hidden:
+                continue
+        elif track_identity(row) not in included:
+            continue
         if updated_row and row.get("track_geometry_fingerprint") != updated_row.get("track_geometry_fingerprint"):
             raise RuntimeError("Shared stage map has outdated route geometry; prepare its maps again")
         row = {**row, **current.get(track_identity(row), {})}
@@ -7677,23 +7736,35 @@ def load_shared_stage_members(metadata, directory, current_rows=()):
     combined["track_points"] = [point for segment in map_segments for point in segment]
     combined["processed_track_segments"] = profile_segments
     combined["profile_member_ids"] = profile_members
+    if set(members) != included or not metadata.get("overlay_geometry"):
+        from map_overlay import json_overlay_geometry
+
+        map_order = list(dict.fromkeys((*metadata.get("overlay_track_internal_ids", ()), *members)))
+        combined["overlay_track_internal_ids"] = [identity for identity in map_order if identity in members
+                                                  for _ in members[identity]["track_segments"]]
+        combined["overlay_geometry"] = json_overlay_geometry(
+            (segment for identity in map_order if identity in members for segment in members[identity]["track_segments"]),
+            geometry_kind="gpx_track",
+        )
     from slideshow_stages import stage_statistics
     combined["stage_statistics"] = stage_statistics([
         {**row, **current.get(track_identity(row), {})} for row in metadata.get("stage_members", [])])
-    combined["overlay_track_types"] = [members.get(identity, {}).get("track_type", "unassigned")
-                                       for identity in metadata.get("overlay_track_internal_ids", [])]
+    overlay_ids = combined.get("overlay_track_internal_ids", [])
+    combined["overlay_track_types"] = [members.get(identity, {}).get("track_type", "unassigned") for identity in overlay_ids]
+    combined["overlay_hidden_tracks"] = [bool(members.get(identity, {}).get("hidden")) for identity in overlay_ids]
+    combined["overlay_count_tracks"] = [members.get(identity, {}).get("count", True) for identity in overlay_ids]
     return combined
 
 
 def active_stage_member(metadata, identity):
     """Switch header/marker context, never replace the stage's map geometry."""
-    if metadata.get("active_member_id") == identity:
+    if not metadata or metadata.get("active_member_id") == identity:
         return metadata
     member = metadata.get("stage_member_data", {}).get(identity)
     if not member:
         return metadata
     updated = dict(metadata)
-    for key in ("track_name", "track_type", "hidden", "stage_number", "track_id", "internal_id",
+    for key in ("track_name", "track_type", "hidden", "count", "stage_number", "track_id", "internal_id",
                 "display_track_number", "track_endpoint_places", "running_speed", "start_time", "end_time",
                 "has_absolute_time", "start_point", "end_point"):
         if key in member:
@@ -7740,9 +7811,9 @@ def shared_stage_block_metadata(metadata, lines, map_index, end_index):
     already = {context[0] for line in lines[:map_index]
                if (context := parse_track_context(line)) is not None and context[1] == "route"}
     stage_distance = sum(float(member.get("track_length_km") or 0) for identity, member in member_data.items()
-                         if identity in already and not member.get("hidden"))
+                         if identity in already and track_contributes(member))
     timeline, spans, endpoints, preceding_endpoints = [], {}, {}, {}
-    start_fraction = 0.
+    start_fraction = block_distance = 0.
     for piece, ((context_row, identity), points, weight) in enumerate(zip(routes, route_points, weights)):
         end_fraction = start_fraction + weight / total
         elapsed = (points[-1]["time"] - points[0]["time"]).total_seconds() if len(points) > 1 else 0
@@ -7755,31 +7826,37 @@ def shared_stage_block_metadata(metadata, lines, map_index, end_index):
             timeline.append({**point, "member_id": identity,
                              "segment_index": piece * 1_000_000 + point.get("segment_index", 0),
                              "block_fraction": start_fraction + local * (end_fraction - start_fraction),
+                             "block_distance_km": block_distance + float(point.get("cumulative_distance_km") or 0),
                              "profile_distance_km": float(member.get("member_distance_offset_km") or 0) + float(point.get("cumulative_distance_km") or 0),
-                             "cumulative_distance_km": stage_distance + (0 if member.get("hidden")
-                                 else float(point.get("cumulative_distance_km") or 0))})
+                             "journey_distance_km": stage_distance + (float(point.get("cumulative_distance_km") or 0)
+                                 if track_contributes(member) else 0)})
         spans[identity] = (start_fraction, end_fraction, points, timeline[first_point_index:])
         if len(timeline) > first_point_index:
             endpoints[identity] = (timeline[first_point_index], timeline[-1])
-        if not member.get("hidden"):
+        if track_contributes(member):
             stage_distance += float(member.get("track_length_km") or 0)
+        block_distance += float(member.get("track_length_km") or 0)
         start_fraction = end_fraction
     result = {**metadata, "block_timeline_points": timeline, "block_member_spans": spans,
               "block_member_endpoints": endpoints, "block_preceding_endpoints": preceding_endpoints,
               "block_maximum_running_speed_kmh": max((safe_float(point.get("running_speed_kmh")) or 0. for point in timeline), default=0.),
               "active_member_id": None,
               "block_stage_prior_distance_km": sum(float(member.get("track_length_km") or 0)
-                  for identity, member in member_data.items() if identity in already and not member.get("hidden")),
+                  for identity, member in member_data.items() if identity in already and track_contributes(member)),
               "block_member_ids": tuple(identity for _index, identity in routes),
               "block_contexts": tuple(contexts)}
     active = set(result["block_member_ids"])
     actual_hidden = {identity for identity, member in member_data.items() if member.get("hidden")}
     result["overlay_hidden_tracks"] = [identity not in active or identity in actual_hidden
                                        for identity in metadata.get("overlay_track_internal_ids", [])]
+    result["overlay_count_tracks"] = [member_data.get(identity, {}).get("count", True)
+                                      for identity in metadata.get("overlay_track_internal_ids", [])]
     result["profile_track_types"] = [member_data[identity].get("track_type", "unassigned")
                                      for identity in metadata.get("profile_member_ids", [])]
     result["profile_hidden_tracks"] = [identity not in active or identity in actual_hidden
                                        for identity in metadata.get("profile_member_ids", [])]
+    result["profile_count_tracks"] = [member_data[identity].get("count", True)
+                                      for identity in metadata.get("profile_member_ids", [])]
     return active_stage_member(result, contexts[0][1][0])
 
 
@@ -7809,16 +7886,18 @@ def combined_stage_metadata(
     track_path: Path,
     summary_row: object,
     summary_path: Optional[Path],
+    *,
+    include_hidden=None,
 ) -> Optional[dict]:
     """Load map metadata and its map-independent derived track payload."""
     metadata = try_read_plot_metadata(track_path.with_suffix(".json"))
     row = summary_row if isinstance(summary_row, dict) else None
     if isinstance(metadata, dict) and metadata.get("stage_plan_version"):
         return load_shared_stage_members(metadata, track_path.parent,
-                                         row.get("_stage_tracks", ()) if row else ())
+                                         row.get("_stage_tracks", ()) if row else (), include_hidden=include_hidden)
     if row is not None:
         metadata = dict(metadata or {})
-        for key in ("ascent_m", "descent_m", "track_extent_mercator", "track_type", "hidden", "stage_number", "track_id", "internal_id", "display_track_number"):
+        for key in ("ascent_m", "descent_m", "track_extent_mercator", "track_type", "hidden", "count", "stage_number", "track_id", "internal_id", "display_track_number"):
             if key in row:
                 metadata[key] = row[key]
     relative = row.get("track_data_sidecar") if row is not None else None
@@ -10486,18 +10565,17 @@ class GPSTrackShowApp:
             line = raw_line.strip()
             if line:
                 lines.append(line)
-        if any(parse_track_context(line) for line in lines):
-            overview = next((line.partition(":")[2].strip() for line in lines
-                             if line.startswith("#Overviewmap:")), "")
-            if overview:
-                path = resolve_path(self._track_asset_dir(), overview)
-                summary = path.with_name(f"{path.stem}-summary.json")
-                try:
-                    rows = json.loads(summary.read_text(encoding="utf-8")).get("tracks", [])
-                except (OSError, ValueError):
-                    rows = []
-                self.playlist_track_rows = rows
-                lines = filter_hidden_track_lines(lines, rows, getattr(self.config, "include_hidden_tracks", False))
+        self.playlist_track_rows = []
+        overview = next((line.partition(":")[2].strip() for line in lines if line.startswith("#Overviewmap:")), "")
+        if overview:
+            path = resolve_path(self._track_asset_dir(), overview)
+            summary = path.with_name(f"{path.stem}-summary.json")
+            try:
+                self.playlist_track_rows = json.loads(summary.read_text(encoding="utf-8")).get("tracks", [])
+            except (OSError, ValueError):
+                pass
+        lines = filter_hidden_track_lines(lines, self.playlist_track_rows,
+                                          getattr(self.config, "include_hidden_tracks", False))
         return lines
 
     def _track_asset_dir(self) -> Path:
@@ -10560,7 +10638,9 @@ class GPSTrackShowApp:
             metadata["profile_type_colors"] = self.config.track_type_colors
         color = type_route_color(metadata.get("track_type"), self.config.track_type_colors)
         key = ((metadata.get("stage_geometry_signature"), tuple(metadata.get("block_member_ids", ())),
-                tuple(self.config.track_type_colors)) if metadata.get("stage_plan_version") else (id(metadata), color))
+                tuple(self.config.track_type_colors), tuple(metadata.get("profile_count_tracks", ())),
+                tuple(metadata.get("profile_hidden_tracks", ())))
+               if metadata.get("stage_plan_version") else (id(metadata), color, track_contributes(metadata)))
         previous = getattr(self, "current_profile_colored_image", None)
         if self.current_elevation_profile_image is not previous or key != getattr(self, "current_profile_color_key", None):
             source = (getattr(self, "current_profile_source_image", None) if self.current_elevation_profile_image is previous
@@ -10839,6 +10919,7 @@ class GPSTrackShowApp:
             track_path,
             row,
             self.compact_track_summary_path,
+            include_hidden=getattr(self.config, "include_hidden_tracks", False),
         )
 
     def _summary_tracks_by_map_filename(self) -> dict[str, dict]:
@@ -10979,7 +11060,8 @@ class GPSTrackShowApp:
             except Exception as exc:
                 warn_message(f"could not load stage map {track_path}: {exc}")
                 return None
-            metadata = combined_stage_metadata(track_path, row, self.compact_track_summary_path)
+            metadata = combined_stage_metadata(track_path, row, self.compact_track_summary_path,
+                                               include_hidden=getattr(self.config, "include_hidden_tracks", False))
         metadata = shared_stage_block_metadata(metadata, self.playlist_lines,
                                               stage.map_index, stage.next_index)
         return self._store_stage_entry(
@@ -11403,7 +11485,7 @@ class GPSTrackShowApp:
                           for identity, relation in preceding.member_contexts if relation == "route"}
             total_before = sum(self._summary_track_length(item)
                 for item in (self._load_compact_track_summary() or {}).get("tracks", [])
-                if track_identity(item) in identities and not item.get("hidden"))
+                if track_identity(item) in identities and track_contributes(item))
         else:
             for preceding in self.stages[:stage_index]:
                 if preceding.directive.is_special:
@@ -11411,7 +11493,8 @@ class GPSTrackShowApp:
                 preceding_row = summary_by_map.get(
                     canonical_track_map_name(Path(preceding.directive.filename).name)
                 )
-                total_before += self._summary_track_length(preceding_row)
+                if preceding_row and track_contributes(preceding_row):
+                    total_before += self._summary_track_length(preceding_row)
         metrics = format_time_lapse_metrics(total_before, 0.0, None) if stage_km else ()
         state = self._build_header_state(lines, metrics, row)
         for presenter, role in (
@@ -11500,7 +11583,8 @@ class GPSTrackShowApp:
         def read_preview() -> None:
             try:
                 image_bytes = track_path.read_bytes()
-                metadata = combined_stage_metadata(track_path, row, summary_path)
+                metadata = combined_stage_metadata(track_path, row, summary_path,
+                                                   include_hidden=getattr(self.config, "include_hidden_tracks", False))
                 error = None
             except Exception as exc:
                 image_bytes = b""
@@ -14033,7 +14117,7 @@ class GPSTrackShowApp:
                 continue
             row = self._stage_summary_row(stage_index)
             distance = self._summary_track_length(row)
-            if distance > 0.0:
+            if distance > 0.0 and track_contributes(row):
                 total_distance += distance
                 has_distance = True
             start_place, destination = stage_name_endpoints(
@@ -14662,7 +14746,7 @@ class GPSTrackShowApp:
             if parse_map_directive(line) is not None:
                 next_index = index
                 break
-            if content.startswith("#Datum:"):
+            if content.lower().startswith(("#datum:", "#date:")):
                 date_text = content.partition(":")[2].strip()
             elif parse_track_context(content):
                 member_context = parse_track_context(content)
@@ -14697,7 +14781,7 @@ class GPSTrackShowApp:
             identities = {context[0] for line in self.playlist_lines[:map_index]
                           if (context := parse_track_context(line)) is not None and context[1] == "route"}
             distance = sum(self._summary_track_length(row) for row in summary.get("tracks", [])
-                           if track_identity(row) in identities and not row.get("hidden"))
+                           if track_identity(row) in identities and track_contributes(row))
             cached[map_index] = distance
             return distance - float((self.current_track_metadata or {}).get("block_stage_prior_distance_km", 0))
         if map_index in self.stage_start_distance_cache:
@@ -14712,7 +14796,10 @@ class GPSTrackShowApp:
             if directive.is_special:
                 continue
             canonical_name = canonical_track_map_name(Path(directive.filename).name)
-            length = self._summary_track_length(summary_by_map.get(canonical_name))
+            summary_row = summary_by_map.get(canonical_name)
+            if summary_row and not track_contributes(summary_row):
+                continue
+            length = self._summary_track_length(summary_row)
             if length <= 0.0:
                 if canonical_name not in self.stage_length_cache:
                     canonical_path = resolve_path(
@@ -14737,6 +14824,7 @@ class GPSTrackShowApp:
                         metadata = None
                     self.stage_length_cache[canonical_name] = (
                         track_length_from_metadata(metadata)
+                        if not isinstance(metadata, dict) or track_contributes(metadata) else 0.0
                     )
                 length = self.stage_length_cache[canonical_name]
             total_km += length
@@ -14755,7 +14843,7 @@ class GPSTrackShowApp:
             identities = {context[0] for line in self.playlist_lines
                           if (context := parse_track_context(line)) is not None and context[1] == "route"}
             self.tour_total_distance_cache = sum(self._summary_track_length(row) for row in summary.get("tracks", [])
-                                               if track_identity(row) in identities and not row.get("hidden"))
+                                               if track_identity(row) in identities and track_contributes(row))
             return self.tour_total_distance_cache
         summary_by_map = self._summary_tracks_by_map_filename()
         total_km = 0.0
@@ -14765,9 +14853,9 @@ class GPSTrackShowApp:
             canonical_name = canonical_track_map_name(
                 Path(stage.directive.filename).name
             )
-            total_km += self._summary_track_length(
-                summary_by_map.get(canonical_name)
-            )
+            row = summary_by_map.get(canonical_name)
+            if row and track_contributes(row):
+                total_km += self._summary_track_length(row)
         self.tour_total_distance_cache = total_km
         return total_km
 
@@ -14776,19 +14864,13 @@ class GPSTrackShowApp:
         entry: PhotoListEntry,
         points: list[dict],
         date_text: Optional[str],
+        *,
+        local_fallback=False,
     ) -> Optional[datetime]:
         """Resolve one media timestamp while retaining values beyond the track end."""
-        reference_time = points[0].get("time") if points else None
+        reference_time = points[0].get("time") if points and not local_fallback else None
         path = resolve_path(self.config.photodir, entry.source_name)
-        metadata = try_read_photo_metadata(media_sidecar_path(path), path) or {}
-        photo_time = parse_iso_datetime(metadata.get("datetime_iso"))
-        if photo_time is None:
-            photo_time = parse_control_datetime(date_text, entry.time_text, reference_time)
-        if photo_time is None:
-            return None
-        if isinstance(reference_time, datetime):
-            photo_time = align_datetime_timezone(photo_time, reference_time)
-        return photo_time
+        return capture_datetime(path, date_text, entry.time_text, reference_time, read_sidecar=try_read_photo_metadata)
 
     def _time_lapse_media_fraction(
         self,
@@ -14798,24 +14880,15 @@ class GPSTrackShowApp:
         photo_time: Optional[datetime] = None,
         steering: Optional[dict] = None,
     ) -> Optional[float]:
-        # Synthetic track times establish motion only; they cannot safely align
-        # a real camera timestamp, so keep those media entries at stage end.
-        if len(points) < 2 or not any(
-            point.get("has_absolute_time") for point in points
-        ):
-            return None
-        if photo_time is None:
+        return self._time_lapse_media_position(entry, points, date_text, photo_time, steering)[0]
+
+    def _time_lapse_media_position(self, entry, points, date_text, photo_time, steering, *, resolved=False):
+        bounds = absolute_timeline_bounds(points)
+        if bounds is None:
+            return None, None
+        if photo_time is None and not resolved:
             photo_time = self._time_lapse_media_datetime(entry, points, date_text)
-        photo_time = apply_walker_steering_datetime(
-            photo_time,
-            steering,
-            points[0].get("time") if points else None,
-        )
-        if photo_time is None:
-            return None
-        start, end = points[0]["time"], points[-1]["time"]
-        total = (end - start).total_seconds()
-        return 0.0 if total <= 0 else max(0.0, min(1.0, (photo_time - start).total_seconds() / total))
+        return walker_time_position(apply_walker_steering_datetime(photo_time, steering, bounds[0]), bounds)
 
     def _time_lapse_weather_at(self, display_time: Optional[datetime]) -> Optional[dict]:
         """Return the latest reached media weather while it is at most one hour old."""
@@ -14847,6 +14920,9 @@ class GPSTrackShowApp:
         medium = getattr(self, "time_lapse_current_media", None)
         if stage is None or medium is None:
             return None
+        holds = getattr(self, "time_lapse_media_holds", None)
+        if holds is not None:
+            return holds.get(medium[0])
         contexts = getattr(stage, "member_contexts", ())
         if not contexts:
             return None
@@ -14882,7 +14958,7 @@ class GPSTrackShowApp:
             self.current_track_metadata = active_stage_member(self.current_track_metadata, identity)
             spans = self.current_track_metadata.get("block_member_spans", {})
             span = spans.get(identity)
-            if span:
+            if span and relation != "stationary":
                 if relation in {"after", "adjacent_after"}:
                     pair = self.current_track_metadata.get("block_member_endpoints", {}).get(identity)
                     marker_state = interpolate_timeline_state([pair[1]], 0) if pair else None
@@ -14904,8 +14980,12 @@ class GPSTrackShowApp:
                 default=0.0,
             ))
         )
+        route_metadata = self.current_track_metadata or {}
+        counted_distance = safe_float((marker_state or {}).get("journey_distance_km"))
+        if counted_distance is None:
+            counted_distance = stage_distance_km if track_contributes(route_metadata) else 0.0
         metrics_lines = format_time_lapse_metrics(
-            self.time_lapse_stage_start_distance_km + stage_distance_km,
+            self.time_lapse_stage_start_distance_km + counted_distance,
             stage_distance_km,
             elevation_m,
         ) if not special_stage else ()
@@ -14995,7 +15075,7 @@ class GPSTrackShowApp:
             stage_view.place_text = None
             stage_view.metrics_total_distance_km = max(
                 self._time_lapse_total_distance(),
-                self.time_lapse_stage_start_distance_km + stage_distance_km,
+                self.time_lapse_stage_start_distance_km + counted_distance,
             )
             stage_view.relation_title = None
             stage_view.header_row_count = 3
@@ -15124,15 +15204,12 @@ class GPSTrackShowApp:
         map_view.media_marker_fixed_arrow = False
         map_view.media_draw_frame = False
         map_view.place_text = None
-        map_view.metrics_total_distance_km = max(
-            self._time_lapse_total_distance(),
-            self.time_lapse_stage_start_distance_km
-            + (
-                safe_float(marker_state.get("stage_distance_km")) or 0.0
-                if isinstance(marker_state, dict)
-                else 0.0
-            ),
-        )
+        counted_distance = safe_float((marker_state or {}).get("journey_distance_km"))
+        if counted_distance is None:
+            counted_distance = (safe_float((marker_state or {}).get("stage_distance_km")) or 0.0
+                                if track_contributes(self.current_track_metadata or {}) else 0.0)
+        map_view.metrics_total_distance_km = max(self._time_lapse_total_distance(),
+                                               self.time_lapse_stage_start_distance_km + counted_distance)
         map_view.relation_title = None
         map_view.header_row_count = 3
         map_view.configureWithImage_metadata_routePoints_arrowLatLon_mediaImage_highlightRoute_(
@@ -15250,23 +15327,29 @@ class GPSTrackShowApp:
         stage = self.stages[stage_index]
         anchor = track_start_in_stage(self.current_track_metadata, self.playlist_lines,
                                       map_index, stage.next_index, request)
-        if standard and anchor["timestamp"] is not None:
+        contexts = (self.current_track_metadata or {}).get("block_contexts", ())
+        plain = bool(contexts and anchor["member_id"] not in explicit_media_members(context for _, context in contexts))
+        if standard and (anchor["timestamp"] is not None or plain):
             date_text = self.current_date
             member = (self.current_track_metadata or {}).get("stage_member_data", {}).get(anchor["member_id"], self.current_track_metadata)
             points = timed_points_from_metadata(member)
+            bounds = absolute_timeline_bounds(points)
+            target = anchor["timestamp"] or (bounds[0] if bounds else None)
             first_row = anchor["row_index"]
-            anchor["row_index"] = stage.next_index
-            for index in range(first_row, stage.next_index):
+            anchor["row_index"] = stage.next_index if target else first_row
+            for index in range(first_row, stage.next_index if target else first_row):
                 line = self.playlist_lines[index]
                 context = parse_track_context(line)
                 if context and context[0] != anchor["member_id"]:
                     anchor["row_index"] = index
                     break
-                if line.startswith("#Datum:"):
+                if line.lower().startswith(("#datum:", "#date:")):
                     date_text = line.partition(":")[2].strip()
                 elif line and not line.startswith("#"):
-                    when = self._time_lapse_media_datetime(parse_photo_entry(line), points, date_text)
-                    if when is not None and when >= anchor["timestamp"]:
+                    when = self._time_lapse_media_datetime(parse_photo_entry(line), points, date_text, **(
+                        {"local_fallback": True} if plain else {}))
+                    if (when is None and anchor["timestamp"] is None
+                            or when is not None and when.astimezone(UTC) >= target.astimezone(UTC)):
                         anchor["row_index"] = index
                         break
         self.resume_track_start_pending = None
@@ -15274,7 +15357,7 @@ class GPSTrackShowApp:
         self._reconstruct_control_state_before(anchor["row_index"])
         GPSTrackShowApp._sync_audio_row(self, anchor["row_index"] - 1)
         for line in self.playlist_lines[map_index:anchor["row_index"]]:
-            if line.startswith("#Datum:"):
+            if line.lower().startswith(("#datum:", "#date:")):
                 self.current_date = line.partition(":")[2].strip()
         return anchor
 
@@ -15404,9 +15487,14 @@ class GPSTrackShowApp:
         self.time_lapse_progress = max(0.0, min(1.0, start_fraction))
         if cache_entry.media_queue is not None and cache_entry.media_datetimes is not None:
             self.time_lapse_media_datetimes = dict(cache_entry.media_datetimes)
+            self.time_lapse_media_holds = cache_entry.media_holds
             queue = list(cache_entry.media_queue)
         else:
             media_events = []
+            holds = {}
+            reached = 0.
+            explicit = explicit_media_members(context for _, context in
+                                              (self.current_track_metadata or {}).get("block_contexts", ()))
             self.time_lapse_media_datetimes = {}
             for media_position, (row_index, entry, date_text) in enumerate(zip(
                 self.time_lapse_stage.media_indexes,
@@ -15417,23 +15505,31 @@ class GPSTrackShowApp:
                            if media_position < len(self.time_lapse_stage.member_contexts) else None)
                 span = (self.current_track_metadata or {}).get("block_member_spans", {}).get(context[0]) if context else None
                 media_points = span[2] if span else self.time_lapse_points
-                media_datetime = self._time_lapse_media_datetime(entry, media_points, date_text)
+                infer = bool(span and context[0] not in explicit)
+                media_datetime = (self._time_lapse_media_datetime(entry, media_points, date_text, local_fallback=True)
+                                  if infer else self._time_lapse_media_datetime(entry, media_points, date_text))
                 if media_datetime is not None:
                     self.time_lapse_media_datetimes[row_index] = media_datetime
-                fraction = self._time_lapse_media_fraction(
+                fraction, inferred_relation = self._time_lapse_media_position(
                     entry,
                     media_points,
                     date_text,
                     photo_time=media_datetime,
                     steering=self.walker_steering_by_row.get(row_index),
+                    resolved=True,
                 )
                 if span:
-                    if context[1] in {"after", "adjacent_after"}:
-                        fraction = span[1]
-                    elif context[1] != "route":
-                        fraction = span[0]
-                    else:
-                        fraction = span[0] + (fraction or 0.) * (span[1] - span[0])
+                    fraction, hold = member_media_target(context, span, fraction, inferred_relation, infer=infer)
+                    if infer and fraction is not None and reached > fraction:
+                        hold = (context[0], "stationary")
+                    if hold is not None:
+                        holds[row_index] = hold
+                elif context and context[1] != "route":
+                    holds[row_index] = context
+                elif context and relation is None and fraction is None:
+                    holds[row_index] = (context[0], "stationary")
+                if fraction is not None:
+                    reached = max(reached, fraction)
                 media_events.append((fraction, row_index, entry))
             queue = (
                 [(1.0, row_index, entry) for row_index, entry in zip(
@@ -15445,9 +15541,13 @@ class GPSTrackShowApp:
             )
             cache_entry.media_datetimes = dict(self.time_lapse_media_datetimes)
             cache_entry.media_queue = list(queue)
+            cache_entry.media_holds = self.time_lapse_media_holds = holds
         self.time_lapse_media_queue = queue
         self.time_lapse_media_cursor = next((index for index, item in enumerate(queue)
-            if item[0] >= self.time_lapse_progress and (track_start is None or item[1] >= track_start["row_index"])), len(queue))
+            if item[0] >= self.time_lapse_progress and (track_start is None or (
+                item[1] >= track_start["row_index"]
+                and ((self.time_lapse_media_holds or {}).get(item[1]) != (track_start["member_id"], "before"))
+            ))), len(queue))
         stored_resume_phase = self.resume_phase_pending
         if track_start is not None and (track_start["timestamp"] is not None or start_fraction > 0):
             stored_resume_phase = PlaybackPhase.TIME_LAPSE.value

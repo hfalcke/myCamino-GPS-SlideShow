@@ -144,6 +144,21 @@ class AdventureEditorSaveTests(unittest.TestCase):
             self.assertIn("gpx", workspace.workspace_dirty_components)
             workspace.gpx_controller.write_gpx_file.assert_not_called()
 
+    def test_explicit_save_persists_migrated_flags_in_a_clean_workspace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = self.workspace(directory)
+            editor = workspace.gpx_controller
+            workspace.workspace_dirty_components.clear()
+            workspace.mutation_journal.acknowledge(workspace.mutation_journal.generation)
+            editor.dirty = False
+            editor.track_flags_need_save = True
+            editor.tracks[0].set_count(False)
+            workspace.executor = Mock()
+            self.assertTrue(GPXEditorController.save_current(editor))
+            editor.write_gpx_file.assert_called_once()
+            self.assertFalse(editor.track_flags_need_save)
+            workspace._queue_derived_track_data.assert_not_called()
+
     def test_standalone_save_and_save_as_keep_existing_workflow(self):
         editor = SimpleNamespace(tracks=[object()], output_field=Mock(stringValue=Mock(return_value="track.gpx")),
             output_path_from_field=lambda: Path("track.gpx"), save_to_path=Mock(), save_with_panel=Mock(return_value=False))

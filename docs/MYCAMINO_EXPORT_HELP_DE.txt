@@ -1,0 +1,31 @@
+Export: Karten, Fotos und Tagebuch zusammenstellen
+
+Bericht einrichten
+Report title legt den Titel fest. Stages wählt alle sichtbaren Tracks (All Shown), die aktuelle Auswahl (Selected Tracks) oder Etappennummern (Stage Numbers). Geben Sie einzelne Etappen und Bereiche ein, etwa 2, 5-7, 11. Select Tracks öffnet den Track Editor. Ausgeblendete Tracks bleiben draußen; sichtbare Tracks ohne Count erscheinen, tragen aber nicht zu Summen und Mittelwerten bei.
+
+Output bietet PDF mit festem Layout oder ein bearbeitbares Word-Dokument (.docx), jeweils in A4-Hoch- oder Querformat. English und Deutsch bestimmen Beschriftungen, Zahlen- und Datumsformate; Eigennamen und Tagebuchtext werden nicht übersetzt. Unter Output file oder über Browse wählen Sie Dateiname und Zielordner. Vor dem Überschreiben fragt myCamino nach.
+
+Page numbers schaltet Seitenzahlen ein. Stage name and number in header zeigt Etappenname und Nummer in der Kopfzeile. Adventure name on every page wiederholt den Berichtstitel. Remove name prefix entfernt eine exakt passende Vorsilbe aus den Tracknamen im Bericht, nicht im Adventure. Das Zahnrad öffnet die Einstellungen für Diary Export. Help öffnet diese Übersicht.
+
+Abschnitte auswählen
+Bei neuen Adventures mit Tracks sind Streckentabelle, Übersichtskarte, Etappenkarten und Statistik sowie beide Höhenprofiloptionen vorausgewählt. Gespeicherte Exportoptionen haben Vorrang.
+
+Overview: Summary table erstellt die Streckentabelle. Die Kästchen darunter wählen ihre Spalten: Row (Zeile), No. (Track-ID), Count (in Summen berücksichtigt), Name, Date, Time, Length (Streckenlänge), Duration (Dauer), Sum (kumulierte Länge), Distance (Luftlinie zum Anker), avg (Durchschnittstempo), mov (Tempo in Bewegung), Ascent, Descent und NPoints (Punktzahl). Overview map fügt eine Gesamtkarte hinzu; Overview elevation profile ergänzt ihr Höhenprofil, sofern verfügbar.
+
+Stage maps and statistics: Erstellt eine Seite je Track. Stage elevation profiles ergänzt die Höhenprofile; Rotate maps erlaubt das Drehen einzelner Karten. Stage statistics zeigt Kennzahlen wie Länge, Dauer und Höhendaten. Stage information box aktiviert den Infokasten. Include checkpoints zeigt Wegmarken und Pausen. Include checkpoint names und Include checkpoint weather zeigen verfügbare Orts- und Wetterdaten. Retrieve missing names und Retrieve missing weather lassen fehlende Werte online abrufen.
+
+Unter Settings > Diary Export > Stage Heading bestimmen Stage number and name und Date and length die Angaben über der Etappenstatistik in Word und PDF. Standardmäßig erscheinen alle vier verfügbaren Angaben. Mit Neither in beiden Feldern entfällt die Überschrift. Streckentabelle, Foto- und Tagebuchkapitel sowie die laufenden Seitenköpfe ändern sich dadurch nicht.
+
+Photos: Übernimmt Fotos in der Reihenfolge der Steuerdatei innerhalb des Tracks. Für eine gleichmäßige Verteilung kann der Export weniger Bilder pro Seite verwenden. Max. photos per page darf um bis zu 10 % (mindestens ein Foto) überschritten werden, wenn dadurch eine Seite entfällt. Include photos without an assigned stage nimmt nicht zugeordnete Bilder in eigenen Datumsabschnitten auf. Die Fotoanzahl ist vor Auswahl und Dateiprüfung nur ein Richtwert. Include independent date chapters in a track selection behält eigenständige Datumsabschnitte für Fotos und Tagebuch auch bei einem Teilauszug.
+
+Diary (Word document): Wählen Sie eine vorhandene .docx-Datei im Pfadfeld oder mit Choose. Das eingekreiste i erklärt, wie Sie ein Tagebuch in Word schreiben und Überschriften, Daten, Track-IDs und Bilder vorbereiten. In der Vorschau lassen sich Zuordnungen korrigieren oder Einträge auslassen. In einem kombinierten Bericht steht der Tagebuchabschnitt nach der Etappenkarte und vor den separaten Fotoseiten. Insert into Existing Word Report fügt das Tagebuch in eine neue Word-Kopie ein, ohne Karten oder Fotos neu zu exportieren. Diese Funktion ist nicht für bestehende PDFs verfügbar.
+
+Auflösung, Karten und große Dateien
+Photo DPI gilt für die separaten Fotoseiten, Output / profile DPI für gerasterte PDF-Inhalte und Word-Höhenprofile, Map DPI für eingebettete Karten. Höhere Werte können Dateigröße und Exportdauer erhöhen. Weitere Einstellungen finden Sie über das Zahnrad.
+
+Work offline verwendet gespeicherte Karten, nutzbare Tiles im Cache und vorhandene Wegmarkendaten, ohne online etwas abzurufen. Ist eine benötigte Karte nicht verfügbar, kann Resume Online den Export an dieser Karte fortsetzen. Refresh Map Snapshots aktualisiert online die ausgewählten Geoapify-Hintergründe im Adventure. Bereits exportierte Berichte und Diashow-Karten bleiben unverändert.
+
+Split large files gilt für Word-Berichte mit mehr als 1.000 ausgewählten Fotos, falls eine Aufteilung ohne Trennung einer Etappe möglich ist. Ask fragt nach, Always teilt automatisch und Never schreibt eine einzige Datei.
+
+Export starten und Ergebnis öffnen
+Export beginnt mit den erforderlichen Rückfragen und zeigt Status und Fortschritt bis zum Speichern. Cancel Export bricht ab, ohne den bisherigen Bericht zu ersetzen. Open öffnet die fertige Datei; Show in Finder zeigt die Datei oder den Ordner mit den Bänden. Reset Export Options setzt nur die Exportauswahl zurück und löscht keine Dateien. Close schließt den Dialog und bricht einen laufenden Export ab. Falls Word das Inhaltsverzeichnis nicht aktualisiert, wählen Sie in Word „Gesamtes Verzeichnis aktualisieren“.

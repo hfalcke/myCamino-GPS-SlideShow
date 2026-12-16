@@ -15,6 +15,7 @@ from pathlib import Path
 
 from gpx_processing import haversine_km
 from gpx_pdf_summary import check_cancelled
+from report_language import report_day_suffix
 
 
 CHECKPOINT_WEATHER_WINDOW_SECONDS = 30 * 60
@@ -254,6 +255,13 @@ def build_checkpoints(processed, parameters):
         if sum(bool(item.break_end) for item in trial) <= len(trial) // 2:
             markers = trial
     markers.sort(key=lambda item: item.position)
+    return checkpoint_interval_speeds(processed, markers)
+
+
+def checkpoint_interval_speeds(processed, markers):
+    """Compute intervals for the exact checkpoints a reader can see."""
+    if not markers:
+        return ()
     distances, seconds = moving_prefixes(processed)
     result = []
     for number, marker in enumerate(markers, 1):
@@ -270,7 +278,7 @@ def build_checkpoints(processed, parameters):
     return tuple(result)
 
 
-def checkpoint_time(marker, origin=None):
+def checkpoint_time(marker, origin=None, language="en"):
     if marker.timestamp is None:
         return ""
     local = marker.timestamp.astimezone()
@@ -278,7 +286,7 @@ def checkpoint_time(marker, origin=None):
     if origin is not None:
         days = (local.date() - origin.astimezone().date()).days
         if days:
-            label += f" ({days:+d}d)"
+            label += f" ({days:+d}{report_day_suffix(language)})"
     return label
 
 
@@ -353,7 +361,7 @@ def coordinate_place(marker):
 class PDFMediaIndex:
     """One read-only, spatially indexed snapshot of existing media sidecars."""
 
-    def __init__(self, directories=(), control_file=None, cancel=None, checkpoint_payloads=()):
+    def __init__(self, directories=(), control_file=None, cancel=None, checkpoint_payloads=(), progress=None):
         from GetGeoLocations import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
         from plot_metadata_utils import media_sidecar_path, validate_media_sidecar
         paths = set()
@@ -374,8 +382,11 @@ class PDFMediaIndex:
                 if path.parent.name not in {"trackimages", ".mycamino"} and Path(path.stem).suffix.lower() in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS:
                     paths.add(path.resolve(strict=False))
         self.cells = {}
-        for path in sorted(paths):
+        total = len(paths)
+        for number, path in enumerate(sorted(paths), 1):
             check_cancelled(cancel)
+            if progress is not None and (number == 1 or number % 16 == 0 or number == total):
+                progress(number, total)
             try:
                 status, payload, _ = validate_media_sidecar(path.with_suffix(""), path)
                 if status != "available":

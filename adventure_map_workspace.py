@@ -189,6 +189,18 @@ def resolved_media_paths(items: Iterable[MediaMapItem]) -> set[Path]:
     return {item.path.resolve(strict=False) for item in items}
 
 
+def match_indexed_media_selection(paths, available_paths):
+    """Use actual indexed paths for unique spelling aliases; retain pending paths."""
+    from filename_matching import FilenameIndex
+
+    paths = set(paths)
+    available = set(available_paths)
+    if paths <= available:
+        return {path: path for path in paths}
+    index = FilenameIndex(available, name=str)
+    return {path: path if path in available else (index.match(path).path or path) for path in paths}
+
+
 def update_media_selection(
     current: Iterable[Path],
     clicked: Iterable[Path],

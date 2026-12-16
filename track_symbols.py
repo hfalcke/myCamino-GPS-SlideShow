@@ -76,10 +76,10 @@ def symbol_paths(kind):
     return (((.5, .98), (.88, .12), (.5, .32), (.12, .12), (.5, .98)),)
 
 
-def draw_pdf_symbol(ax, kind, *, color="#2463B4"):
+def draw_pdf_symbol(ax, kind, *, color="#2463B4", linewidth=1.7):
     for path in symbol_paths(kind):
         ax.plot([p[0] for p in path], [p[1] for p in path], color=color,
-                linewidth=1.7, solid_capstyle="round", solid_joinstyle="round")
+                linewidth=linewidth, solid_capstyle="round", solid_joinstyle="round")
     ax.set(xlim=(-.08, 1.08), ylim=(-.08, 1.08), aspect="equal")
     ax.axis("off")
 

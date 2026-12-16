@@ -28,7 +28,11 @@ class WorkspaceTrackSelectionTests(unittest.TestCase):
             tracks=tracks, selected_nrs=[101], track_table=Mock(), suppress_selection_change=False,
             update_selection_field=Mock(), highlight_selected_rows=Mock(), redraw_open_plot_views=Mock(),
             refresh_elevation_profile_for_plot_view=Mock(), sync_elevation_profile_to_plot_view=Mock(),
-            set_status=Mock(), mark_dirty=Mock(), compute_metrics=Mock(), render_summary_plot=Mock())
+            set_status=Mock(), mark_dirty=Mock(), compute_metrics=Mock(), render_summary_plot=Mock(),
+            schedule_track_feedback=Mock(), _update_selection_detail=Mock(),
+            editor_close_finalized=False, track_feedback_timer=None, visibility_dirty_ids=set(),
+            visibility_totals_job=None, selection_refresh_pending=False, selection_detail_pending=False,
+            selection_detail_job=None)
         controller.selected_tracks = lambda: [track for track in tracks if track.nr in controller.selected_nrs]
         controller.set_track_selection = lambda ids, **kwargs: GPXEditorController.set_track_selection(controller, ids, **kwargs)
         plot = SimpleNamespace(
@@ -66,6 +70,7 @@ class WorkspaceTrackSelectionTests(unittest.TestCase):
         e = event(flags=flags, clicks=clicks)
         invoke(PlotView.mouseDown_, plot, e)
         invoke(PlotView.mouseUp_, plot, e)
+        invoke(GPXEditorController.applyDeferredTrackFeedback_, plot.controller, None)
 
     def assert_no_document_work(self, controller, plot):
         controller.mark_dirty.assert_not_called()
@@ -86,12 +91,14 @@ class WorkspaceTrackSelectionTests(unittest.TestCase):
                 plot.schedule_point_editing_long_press.assert_not_called()
                 invoke(PlotView.mouseUp_, plot, event())
                 self.assertEqual(controller.selected_nrs, [205])
+                controller.highlight_selected_rows.assert_called_once()
+                controller.refresh_elevation_profile_for_plot_view.assert_not_called()
+                invoke(GPXEditorController.applyDeferredTrackFeedback_, controller, None)
                 self.assertEqual(workspace.selected_track_identity, '205')
                 self.assertEqual(plot.plot_info['current_track_nr'], 205)
                 self.assertIsNone(plot.cursor)
                 self.assertIsNone(plot.marker)
                 self.assertEqual(plot.plot_info['metadata'], before)
-                controller.highlight_selected_rows.assert_called_once()
                 controller.track_table.scrollRowToVisible_.assert_called_once_with(1)
                 controller.refresh_elevation_profile_for_plot_view.assert_called_once_with(plot)
                 workspace.openTrackEditor_.assert_not_called()
@@ -237,10 +244,21 @@ class WorkspaceTrackSelectionTests(unittest.TestCase):
         controller.track_table.selectedRowIndexes.return_value = indexes
         GPXEditorController.table_selection_changed(controller)
         self.assertEqual(controller.selected_nrs, [900])
+        controller.highlight_selected_rows.assert_not_called()
+        controller.refresh_elevation_profile_for_plot_view.assert_not_called()
+        invoke(GPXEditorController.applyDeferredTrackFeedback_, controller, None)
         self.assertEqual(workspace.selected_track_identity, '900')
         self.assertEqual(plot.plot_info['current_track_nr'], 900)
         controller.refresh_elevation_profile_for_plot_view.assert_called_once_with(plot)
         self.assert_no_document_work(controller, plot)
+
+    def test_rapid_selection_publishes_only_the_latest_track(self):
+        workspace, controller, plot, _ = self.setup_workspace()
+        controller.set_track_selection([205], from_table=True)
+        controller.set_track_selection([900], from_table=True)
+        invoke(GPXEditorController.applyDeferredTrackFeedback_, controller, None)
+        self.assertEqual(workspace.selected_track_identity, '900')
+        controller.refresh_elevation_profile_for_plot_view.assert_called_once_with(plot)
 
     def test_repeated_selection_is_a_noop_and_uses_stable_internal_ids(self):
         workspace, controller, plot, _ = self.setup_workspace()

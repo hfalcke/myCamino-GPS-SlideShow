@@ -1,5 +1,6 @@
 import time
 import unittest
+import threading
 from collections import OrderedDict
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -7,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from AppKit import NSMakeRect, NSEventModifierFlagShift
 from GPXEditor import ElevationProfileView, GPXEditorController, PlotView
-from interactive_tile_viewport import visible_tiles, zoomed_extent
+from interactive_tile_viewport import TileCoordinate, visible_tiles, zoomed_extent
 
 
 def invoke(method, *args):
@@ -144,6 +145,9 @@ class SettledTileResolutionTests(unittest.TestCase):
             cancel_interactive_tile_requests=Mock(), ensure_interactive_tile_store_provider=lambda: "osm",
             current_extent=lambda: extent, bounds=lambda: NSMakeRect(0, 0, 1000, 720),
             interactive_tile_executor=SimpleNamespace(submit=Mock(side_effect=lambda *args, **kwargs: Future())),
+            interactive_cache_executor=SimpleNamespace(submit=Mock(side_effect=lambda *args, **kwargs: Future())),
+            interactive_tile_cancel_event=threading.Event(), interactive_tile_transfers_blocked=None,
+            interactive_tile_provider_cache_key=lambda: "osm",
             deliver_interactive_tile=Mock(),
         )
         plot.current_tile_zoom = lambda: PlotView.current_tile_zoom(plot)
@@ -159,7 +163,8 @@ class SettledTileResolutionTests(unittest.TestCase):
         self.assertLessEqual(len(plot.interactive_tile_target_keys), 48)
         self.assertIs(plot.interactive_tiles[(2, 2, 1)], old_tile)
         self.assertTrue(all(key[0] == plot.current_tile_zoom() for key in plot.interactive_tile_target_keys))
-        self.assertEqual(plot.interactive_tile_executor.submit.call_count, len(plot.interactive_tile_target_keys))
+        self.assertEqual(plot.interactive_cache_executor.submit.call_count, len(plot.interactive_tile_target_keys))
+        plot.interactive_tile_executor.submit.assert_not_called()
 
     def test_zooming_increases_requested_resolution_without_unbounded_tile_count(self):
         plot, extent = self.plot()
@@ -175,22 +180,52 @@ class SettledTileResolutionTests(unittest.TestCase):
     def test_repeated_settled_request_deduplicates_pending_tiles(self):
         plot, _extent = self.plot()
         invoke(PlotView.requestInteractiveTiles_, plot, None)
-        count = plot.interactive_tile_executor.submit.call_count
+        count = plot.interactive_cache_executor.submit.call_count
         invoke(PlotView.requestInteractiveTiles_, plot, None)
-        self.assertEqual(plot.interactive_tile_executor.submit.call_count, count)
+        self.assertEqual(plot.interactive_cache_executor.submit.call_count, count)
+
+    def test_expired_tile_is_revalidated_without_discarding_its_visible_image(self):
+        plot, extent = self.plot()
+        zoom = plot.recommended_tile_zoom(extent)
+        tiles = visible_tiles(extent, zoom)
+        for tile in tiles:
+            plot.interactive_tiles[(tile.zoom, tile.x, tile.y)] = object()
+        expired = tiles[0]
+        key = (expired.zoom, expired.x, expired.y)
+        image = plot.interactive_tiles[key]
+        plot.interactive_tile_fresh_until = {key: 1.0}
+
+        invoke(PlotView.requestInteractiveTiles_, plot, None)
+
+        request = plot.interactive_tile_executor.submit
+        request.assert_called_once()
+        self.assertEqual(request.call_args.args[1], expired)
+        self.assertIs(plot.interactive_tiles[key], image)
 
     def test_settled_request_is_not_lost_after_an_interrupted_pan(self):
         plot, _extent = self.plot()
         plot.pan_active = True
         invoke(PlotView.requestInteractiveTiles_, plot, None)
-        self.assertTrue(plot.interactive_tile_executor.submit.called)
+        self.assertTrue(plot.interactive_cache_executor.submit.called)
 
     def test_cancelled_pan_timer_cannot_start_obsolete_requests(self):
         plot, _extent = self.plot()
         plot.interactive_tile_timer = None
         plot.pan_active = True
         invoke(PlotView.requestInteractiveTiles_, plot, object())
+        plot.interactive_cache_executor.submit.assert_not_called()
+
+    def test_only_a_current_disk_miss_enters_the_network_queue(self):
+        plot, _extent = self.plot()
+        invoke(PlotView.requestInteractiveTiles_, plot, None)
+        generation = plot.interactive_tile_generation
+        key = next(iter(plot.interactive_tile_target_keys))
+        payload = {"key": key, "generation": generation, "provider_key": "osm", "cache_miss": True}
+        invoke(PlotView.installInteractiveTile_, plot, {**payload, "generation": generation - 1})
         plot.interactive_tile_executor.submit.assert_not_called()
+        invoke(PlotView.installInteractiveTile_, plot, payload)
+        plot.interactive_tile_executor.submit.assert_called_once()
+        self.assertEqual(plot.interactive_tile_executor.submit.call_args.args[1], TileCoordinate(*key))
 
     def test_pan_preview_cancels_requests_without_scheduling_downloads(self):
         plot, extent = self.plot()

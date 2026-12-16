@@ -11,6 +11,7 @@ import argparse
 import concurrent.futures
 import copy
 from collections import OrderedDict, defaultdict
+from contextlib import nullcontext
 import io
 import json
 import math
@@ -28,20 +29,24 @@ from pathlib import Path
 from statistics import median
 from typing import Iterable
 
-from plot_rendering import add_headless_basemap, new_figure, serialized_plotting
+from plot_rendering import PLOT_RENDER_LOCK, add_headless_basemap, new_figure, serialized_plotting
 
 from elevation_profile_cache import elevation_profile_visible_range
 from gpx_pdf_summary import (
-    DEFAULT_PDF_COLUMNS, PDF_EXPORT_EXECUTOR, PDFExportCancelled,
-    PDF_CHECKPOINT_OPTIONS, SummaryOptions, SummarySnapshot, check_cancelled, export_summary_pdf,
-    pdf_report_parameters,
-    report_name, reusable_map_background, select_summary_tracks, summary_track,
+    DEFAULT_PDF_COLUMNS, PDF_COLUMNS, PDF_EXPORT_EXECUTOR, PDFExportCancelled,
+    PDF_CHECKPOINT_OPTIONS, REPORT_FORMATS, SummaryOptions, SummarySnapshot, check_cancelled, export_summary_pdf,
+    pdf_report_parameters, report_output_path,
+    report_name, reusable_map_background, select_summary_tracks, summary_track, weather_credit_figure,
 )
 from gpx_pdf_details import PDFMediaIndex, build_checkpoints
 from gpx_pdf_enrichment import enrich_checkpoints, prepare_checkpoint_cache
 from gpx_pdf_layout import (
-    continuation_figures, draw_checkpoint_markers, draw_panel, measure_panel, report_title, track_statistics,
+    PAGE_GAP, PAGE_SIDE, PAGE_VERTICAL, PROFILE_BOTTOM_INSET, PROFILE_LEFT_INSET, PROFILE_RIGHT_INSET,
+    PROFILE_TRACK_INSETS, TITLE_LINE, TITLE_SIZE,
+    draw_checkpoint_markers, draw_panel, draw_profile_frame, plan_overview_page, plan_track_page, track_statistics,
+    profile_distance_limits, profile_elevation_limits, profile_scale_bar_position,
 )
+from report_language import REPORT_LANGUAGES, report_date, report_day_suffix, report_decimal, report_text
 
 import objc
 from AppKit import (
@@ -129,8 +134,10 @@ from beta_notice import (
 )
 from cocoa_button_style import apply_liquid_glass_button_style, make_liquid_glass_button
 from cocoa_table_editing import make_table_text_cell
-from basemap_tile_utils import tolerate_missing_tiles
+from basemap_tile_utils import TileRenderBatch, tolerate_missing_tiles
 from adventure_parameters import (
+    DIARY_EXPORT_SECTION,
+    effective_map_source,
     EDITOR_PARAMETER_KEYS,
     EDITOR_PARAMETER_SECTIONS,
     default_parameters,
@@ -139,7 +146,7 @@ from adventure_parameters import (
 )
 from cocoa_parameter_editor import CocoaParameterEditor
 from cocoa_map_provider_setup import configure_hosted_provider, run_map_provider_setup
-from cocoa_media_viewer import CocoaMediaViewer
+from cocoa_media_viewer import shared_media_viewer
 from cocoa_native_menus import (
     ReusableToolWindowDelegate,
     WindowMenuCoordinator,
@@ -152,8 +159,9 @@ from cocoa_application_news import install_application_news
 from workspace_mutations import MutationKind, WorkspaceMutation
 from track_types import (TRACK_TYPES, TYPE_LABELS, element_track_type, normalize_track_type,
                          stage_number, track_number, track_ids, numbering_proposal, track_color, report_stage_title,
-                         allocate_track_ids, store_document_counter, apply_numbering_proposal)
-from track_symbols import draw_pdf_symbol
+                         allocate_track_ids, store_document_counter, apply_numbering_proposal, stage_assignment_proposal,
+                         track_flags, store_track_flags, track_contributes, editor_extension)
+from AppKit import NSStrikethroughStyleAttributeName
 
 
 def cocoa_track_color(track, parameters=None):
@@ -220,17 +228,20 @@ from map_provider_utils import (
     DEFAULT_TILE_CACHE_DIR,
     TileCacheMissError,
     TileRequestCancelled,
-    configure_contextily_cache,
+    TileTransferPaused,
     contextily_provider,
     contextily_request_timeout,
     provider_display_name,
     provider_attribution,
     provider_requires_credential,
     provider_tile_url,
-    prune_contextily_cache,
     read_provider_credential,
 )
 from map_provider_setup import load_map_provider_preference, save_map_provider_preference
+from map_tile_cache import cache_for, cache_in_use, schedule_maintenance, tile_key
+from network_availability import network_availability
+from report_progress import ReportProgress
+from report_map_snapshots import ReportMapSnapshots
 from map_overlay import MapOverlayScene, normalize_overlay_segments
 from control_preview_cache import ThumbnailMemoryCache, create_or_reuse_thumbnail
 from interactive_tile_viewport import (
@@ -239,7 +250,6 @@ from interactive_tile_viewport import (
     aspect_preserving_rect,
     clamp_extent_to_web_mercator,
     is_complete_world_extent,
-    load_tile_png,
     mouse_wheel_zoom_factor,
     retained_tile_draw_order,
     shifted_extent as shifted_interactive_extent,
@@ -249,6 +259,7 @@ from interactive_tile_viewport import (
     tile_intersects_extent,
     tile_zoom_for_viewport,
     visible_tiles,
+    viewport_tile_loader,
     zoomed_extent as zoomed_interactive_extent,
 )
 from track_timing_utils import timestamps_from_start
@@ -279,6 +290,16 @@ def process_track_for_staged_load(
         processed,
         display_geometry_for_processed_track(processed),
     )
+
+
+def prepare_selection_detail(element, options, fingerprint):
+    from gpx_processing import processed_track_data_fingerprint
+
+    fingerprint = fingerprint or processing_input_fingerprint(element)
+    processed = process_track_element(element, options, fingerprint=fingerprint)
+    identities = frozenset((semantic_track_fingerprint(element), processed_track_geometry_fingerprint(processed),
+                            processed_track_data_fingerprint(processed)))
+    return fingerprint, processed, identities
 
 
 def prepare_gpx_sources_for_load(
@@ -400,6 +421,27 @@ def bundled_resource_path(filename: str) -> Path:
 
 MIN_WINDOW_WIDTH = 1180.0
 MIN_WINDOW_HEIGHT = 700.0
+STAGE_GROUPING_HINT = "Shared Stage Numbers create IDs like 7a and 7b."
+TRACK_COLUMN_HELP = {
+    "row": "Current position in the table. The summary row counts tracks with both Show and Count checked.",
+    "nr": "Editable ordering number, managed with Renumber. It can be blank and is not the internal ID.",
+    "stage": "Group number. Give tracks the same Stage Number using Assign to Stage or by editing this cell. Blank means no assigned stage.",
+    "track_id": "Automatic stage label, such as 7 or 7a. Letters follow Sort Order, with unnumbered members last. Hidden tracks count; sorting the table does not change the letters.",
+    "type": "Activity or transport, such as Hiking or Bus. Click a Type cell to choose, or use Set Track Type for multiple tracks.",
+    "show": "Show or hide this track. Hidden tracks do not contribute to cumulative length or the Average / Total row.",
+    "count": "Include this track in journey totals and averages when Show is checked. Shown tracks that do not count are dashed.",
+    "name": "Track name. Edit this cell to change it without changing the source filename.",
+    "date": "Track date and start time when available. Edit this cell to change the track date or time.",
+    "length": "Distance traveled along the processed route, in kilometres.",
+    "duration": "Elapsed recorded time. An unavailable value means the track does not have enough timing information.",
+    "sum": "Cumulative length of shown, counted tracks through this row, in current table order.",
+    "distance": "Straight-line distance from this track's endpoint to the anchor, in kilometres.",
+    "speed": "Average speed over the recorded duration, including stops.",
+    "moving_speed": "Average speed while moving, excluding stops using the GPX Processing speed threshold.",
+    "ascent": "Total elevation gained along the processed track, in metres.",
+    "descent": "Total elevation lost along the processed track, in metres.",
+    "npoints": "Number of retained waypoints used in the processed track.",
+}
 PADDING = 14.0
 FIELD_HEIGHT = 26.0
 BUTTON_HEIGHT = 28.0
@@ -410,6 +452,7 @@ POINT_DRAG_TYPE = "myCaminoGPXEditorPointRows"
 FILE_DRAG_TYPE = "NSFilenamesPboardType"
 POINT_PASTEBOARD_TYPE = "org.mycamino.gpx-track-points"
 UNTIMED_PROMPT_SUPPRESSION_KEY = "org.mycamino.gpx-editor.untimed-prompt-suppressed.v1"
+TRACK_FLAG_MIGRATION_NOTICE_KEY = "org.mycamino.gpx-editor.track-count-migration-notices.v1"
 UNTIMED_PROMPT_SUPPRESSION_LIMIT = 2000
 ADVENTURE_UNTIMED_PROMPT_SUPPRESSIONS_FIELD = (
     "untimed_prompt_suppressed_track_identities"
@@ -1074,6 +1117,7 @@ class TrackRecord:
     processed: ProcessedTrack | None = field(default=None, repr=False)
     processed_signature: tuple | None = field(default=None, repr=False)
     processed_fingerprint: str | None = field(default=None, repr=False)
+    media_match_fingerprints: frozenset[str] = field(default_factory=frozenset, repr=False)
     display_geometry: dict | None = field(default=None, repr=False)
     display_geometry_cache: dict[int, CachedDisplayTrack] = field(
         default_factory=dict, repr=False
@@ -1090,7 +1134,9 @@ class TrackRecord:
             raise ValueError("Internal track IDs must be positive whole numbers.")
         number = track_number(self.element, self.nr)
         stage = stage_number(self.element, number if number is not None else self.nr)
+        hidden, count = track_flags(self.element)
         get_or_create_mycamino_track_extension(self.element).set("internal_id", str(self.nr))
+        store_track_flags(self.element, hidden=hidden, count=count)
         self.set_order_number(number)
         self.set_stage_number(stage)
 
@@ -1100,7 +1146,7 @@ class TrackRecord:
 
     @property
     def display_label(self):
-        return f"Track #{self.track_number}" if self.track_number is not None else "Unnumbered track"
+        return f"Order #{self.track_number}" if self.track_number is not None else "Track without Sort Order"
 
     @property
     def name(self) -> str:
@@ -1108,22 +1154,17 @@ class TrackRecord:
 
     @property
     def hidden(self) -> bool:
-        for candidate in self.element.findall("gpx:extensions/*", NS):
-            if candidate.tag == MYCAMINO_EXT_TAG or candidate.tag.endswith("}" + MYCAMINO_EXT_TAG):
-                value = (candidate.get("hidden") or candidate.findtext("hidden", default="") or candidate.text or "").strip().casefold()
-                return value in {"1", "true", "yes", "hidden"}
-        return False
+        return track_flags(self.element)[0]
 
     def set_hidden(self, hidden: bool):
-        extensions = get_or_create_track_extensions(self.element)
-        node = None
-        for candidate in list(extensions):
-            if candidate.tag == MYCAMINO_EXT_TAG or candidate.tag.endswith("}" + MYCAMINO_EXT_TAG):
-                node = candidate
-                break
-        if node is None:
-            node = ET.SubElement(extensions, MYCAMINO_EXT_TAG)
-        node.set("hidden", "yes" if hidden else "no")
+        store_track_flags(self.element, hidden=hidden, count=self.count)
+
+    @property
+    def count(self) -> bool:
+        return track_flags(self.element)[1]
+
+    def set_count(self, count: bool):
+        store_track_flags(self.element, hidden=self.hidden, count=count)
 
     @property
     def stored_order_number(self) -> int | None:
@@ -1132,7 +1173,7 @@ class TrackRecord:
     def set_order_number(self, number: int | None):
         node = get_or_create_mycamino_track_extension(self.element)
         if number is not None and int(number) < 1:
-            raise ValueError("Track Number must be positive or unassigned.")
+            raise ValueError("Sort Order must be positive or unassigned.")
         node.set(MYCAMINO_ORDER_NUMBER_ATTR, str(int(number)) if number is not None else "")
         node.attrib.pop("track_number_unassigned", None)
 
@@ -1152,7 +1193,7 @@ class TrackRecord:
             get_or_create_mycamino_track_extension(self.element).set("stage_number", "")
             return
         if int(number) < 1:
-            raise ValueError("Stage must be a positive number.")
+            raise ValueError("Stage Number must be positive.")
         get_or_create_mycamino_track_extension(self.element).set("stage_number", str(int(number)))
 
     @property
@@ -1211,6 +1252,7 @@ class TrackRecord:
 class VisibilityUndoEntry:
     before: dict[int, bool]
     after: dict[int, bool]
+    field: str = "show"
 
 
 @dataclass(frozen=True)
@@ -1295,8 +1337,12 @@ class EditorTableDataSource(NSObject):
             return ""
         identifier = str(table_column.identifier())
         value = self.controller.table_rows[row].get(identifier, "")
-        if identifier == "show" and row < len(self.controller.tracks):
-            return NSControlStateValueOn if value == "yes" else NSControlStateValueOff
+        if identifier in {"show", "count"} and row < len(self.controller.tracks):
+            track = self.controller.tracks[row]
+            enabled = not track.hidden if identifier == "show" else track.count
+            return NSControlStateValueOn if enabled else NSControlStateValueOff
+        if identifier == "type" and value and self.controller.track_mutations_enabled:
+            return f"{value} \N{BLACK DOWN-POINTING SMALL TRIANGLE}"
         return value
 
     def tableView_setObjectValue_forTableColumn_row_(self, _table_view, value, table_column, row):
@@ -1313,7 +1359,7 @@ class EditorTableDataSource(NSObject):
                 identifier = str(
                     _table_view.tableColumns()[clicked_column].identifier()
                 )
-                if identifier == "show":
+                if identifier in {"show", "count"}:
                     return False
         except (AttributeError, IndexError, TypeError, ValueError):
             pass
@@ -1322,7 +1368,7 @@ class EditorTableDataSource(NSObject):
     def tableView_willDisplayCell_forTableColumn_row_(
         self, table_view, cell, table_column, row
     ):
-        if str(table_column.identifier()) == "show":
+        if str(table_column.identifier()) in {"show", "count"}:
             # NSButtonCell does not implement the text-color API used by the
             # text columns. Sending it setTextColor_ aborts AppKit rather than
             # producing a recoverable Python exception.
@@ -1340,7 +1386,8 @@ class EditorTableDataSource(NSObject):
             cell.setTextColor_(NSColor.controlTextColor())
             return
         cell.setFont_(base_font)
-        if 0 <= row < len(self.controller.tracks) and self.controller.tracks[row].hidden:
+        track = self.controller.tracks[row] if 0 <= row < len(self.controller.tracks) else None
+        if track is not None and (track.hidden or not getattr(track, "count", True)):
             if table_view.isRowSelected_(row):
                 selected_color = getattr(NSColor, "alternateSelectedControlTextColor", None)
                 cell.setTextColor_(
@@ -1350,6 +1397,17 @@ class EditorTableDataSource(NSObject):
                 cell.setTextColor_(NSColor.disabledControlTextColor())
         else:
             cell.setTextColor_(NSColor.controlTextColor())
+        if track is not None and cell.stringValue() and hasattr(cell, "attributedStringValue"):
+            attributed = cell.attributedStringValue()
+            strike = attributed.attribute_atIndex_effectiveRange_(NSStrikethroughStyleAttributeName, 0, None)[0]
+            if bool(strike) != track.hidden:
+                text = attributed.mutableCopy()
+                span = (0, text.length())
+                if track.hidden:
+                    text.addAttribute_value_range_(NSStrikethroughStyleAttributeName, 1, span)
+                else:
+                    text.removeAttribute_range_(NSStrikethroughStyleAttributeName, span)
+                cell.setAttributedStringValue_(text)
 
     def tableView_rowViewForRow_(self, _table_view, row):
         if row == len(self.controller.tracks):
@@ -1551,6 +1609,50 @@ def visible_track_count(tracks: Iterable[TrackRecord]) -> int:
     return sum(1 for track in tracks if not track.hidden)
 
 
+def track_has_waypoints(track):
+    return track.element.find("gpx:trkseg/gpx:trkpt", NS) is not None
+
+
+def visibility_totals(snapshot):
+    """Recalculate only the columns affected by Show/Count, from cached numbers."""
+    cumulative = 0.0
+    distances, durations = [], []
+    counts = points = 0
+    values = {key: [] for key in ("length", "speed", "moving_speed", "ascent", "descent")}
+    for contributes, metrics in snapshot:
+        if contributes:
+            length = metrics["length_km"]
+            cumulative += length
+            counts += 1
+            points += metrics.get("npoints", 0)
+            if length > 0:
+                values["length"].append(length)
+            duration = metrics["duration"]
+            if duration is not None and duration.total_seconds() > 0:
+                durations.append(duration)
+            for key, source in (("speed", "speed_kmh"), ("moving_speed", "moving_speed_kmh"),
+                                ("ascent", "ascent_m"), ("descent", "descent_m")):
+                if metrics[source] is not None:
+                    values[key].append(metrics[source])
+        distances.append(f"{cumulative:.1f}")
+    summary = {key: average_text(items) for key, items in values.items()}
+    summary.update(row=str(counts), sum=f"{cumulative:.1f}", npoints=str(points),
+                   duration=format_total_duration(sum(durations, timedelta())) if durations else "N/A")
+    return distances, summary
+
+
+def average_text(values):
+    return "N/A" if not values else f"{sum(values) / len(values):.1f}"
+
+
+def track_info_heading(track, identity):
+    labels = [track.display_label] if track.track_number is not None else []
+    if identity:
+        labels.append(f"Track ID {identity}")
+    heading = " \N{MIDDLE DOT} ".join(labels)
+    return f"{heading}: {track.name}" if heading else track.name
+
+
 def selected_tracks_export_filename(tracks: Iterable[TrackRecord]) -> str:
     """Return a readable default filename for a selected-track export."""
     selected = list(tracks)
@@ -1693,8 +1795,8 @@ def write_selected_tracks_gpx(
 
 TRACK_SORT_CRITERIA = (
     ("date", "Date & Time"),
-    ("nr", "Track Number"),
-    ("stage", "Stage"),
+    ("nr", "Sort Order"),
+    ("stage", "Stage Number"),
     ("track_id", "Track ID"),
     ("type", "Type"),
     ("name", "Name"),
@@ -1710,6 +1812,54 @@ TRACK_SORT_CRITERIA = (
 
 
 class EditorTableView(NSTableView):
+    def mouseDown_(self, event):
+        controller = getattr(self, "controller", None)
+        if controller is not None and controller.track_mutations_enabled and not (
+            event.modifierFlags() & (NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagControl)
+        ):
+            point = self.convertPoint_fromView_(event.locationInWindow(), None)
+            row, column = int(self.rowAtPoint_(point)), int(self.columnAtPoint_(point))
+            if 0 <= row < len(controller.tracks) and column >= 0 and str(
+                self.tableColumns()[column].identifier()
+            ) == "type":
+                self.show_track_type_menu(row, column)
+                return
+        objc.super(EditorTableView, self).mouseDown_(event)
+
+    @objc.python_method
+    def show_track_type_menu(self, row, column):
+        track = self.controller.tracks[row]
+        if not self.window().makeFirstResponder_(self):
+            return
+        if not any(item is track for item in self.controller.tracks):
+            return
+        menu = NSMenu.alloc().initWithTitle_("Track Type")
+        current = None
+        for kind, label, _color, _marker in TRACK_TYPES:
+            item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(label, "chooseCellTrackType:", "")
+            item.setTarget_(self)
+            item.setRepresentedObject_(kind)
+            if kind == track.track_type:
+                item.setState_(NSControlStateValueOn)
+                current = item
+            menu.addItem_(item)
+        cell = self.frameOfCellAtColumn_row_(column, row)
+        self.track_type_menu_target = track
+        try:
+            menu.popUpMenuPositioningItem_atLocation_inView_(
+                current, NSMakePoint(cell.origin.x + 4, cell.origin.y), self,
+            )
+        finally:
+            self.track_type_menu_target = None
+
+    @objc.IBAction
+    def chooseCellTrackType_(self, sender):
+        track = getattr(self, "track_type_menu_target", None)
+        kind = str(sender.representedObject())
+        if (kind in TYPE_LABELS and track is not None and self.controller.track_mutations_enabled
+                and any(item is track for item in self.controller.tracks)):
+            self.controller.change_track_type([track], kind)
+
     def menuForEvent_(self, event):
         controller = getattr(self, "controller", None)
         if controller is None:
@@ -1827,10 +1977,16 @@ class PlotView(NSView):
         self.interactive_tiles_active = False
         self.plot_closed = False
         self.interactive_tiles = OrderedDict()
+        self.interactive_tile_fresh_until = {}
         self.interactive_tile_store_provider_key = ""
         self.interactive_tile_target_keys = set()
         self.interactive_tile_generation = 0
         self.interactive_tile_futures = {}
+        self.interactive_tile_cancel_event = threading.Event()
+        self.interactive_tile_transfers_blocked = None
+        self.interactive_cache_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="mycamino-map-cache",
+        )
         self.interactive_tile_timer = None
         self.pinch_finish_timer = None
         self.wheel_finish_timer = None
@@ -1890,18 +2046,21 @@ class PlotView(NSView):
             ]
             transformer = self._point_transformer(points, bounds)
         self.draw_track_layers(processed_tracks, transformer)
+        cursor_visible = self.cursor is not None and self.cursor[2] in tracks
         if self.mode == "overview" and self.show_endpoint_markers:
             self.draw_overview_track_endpoint_dots(transformer)
-        self.draw_selection_overlay(transformer)
+        self.draw_selection_overlay(transformer, tracks)
         if self.mode == "overview":
             self.draw_overview_endpoint_markers(transformer)
         if self.mode == "track" and tracks:
-            current_track = self.current_track_for_title() or tracks[0]
+            current_track = self.current_track_for_title()
+            if current_track not in tracks:
+                current_track = tracks[0]
             self.draw_track_start_end_markers(current_track, transformer)
             self.draw_media_markers(current_track, transformer, bounds)
         if self.mode == "overview" and self.show_track_numbers:
             self.draw_track_number_labels(transformer)
-        if self.cursor is not None:
+        if cursor_visible:
             point = self.cursor[1]
             x, y = transformer(point)
             self.draw_cursor_arrow(transformer, bounds)
@@ -1920,10 +2079,10 @@ class PlotView(NSView):
             dot.setLineWidth_(2.0)
             dot.fill()
             dot.stroke()
-        self.draw_selection_marker(transformer)
+            self.draw_selection_marker(transformer)
         if self.show_info and self.context_overlay_coordinate is not None:
             self.draw_coordinate_overlay(self.context_overlay_coordinate, bounds)
-        elif self.show_info and self.cursor is not None:
+        elif self.show_info and cursor_visible:
             self.draw_overlay(self.cursor[1], self.cursor[0], bounds)
         if self.interactive_tiles_active:
             self.draw_interactive_attribution(bounds)
@@ -2034,7 +2193,7 @@ class PlotView(NSView):
     def display_tracks(self) -> list[TrackRecord]:
         show_hidden = bool(getattr(self.adventure_workspace_delegate, "show_hidden_tracks", False))
         if self.mode == "overview":
-            tracks = list(self.controller.tracks) if show_hidden else self.controller.visible_tracks()
+            tracks = [track for track in self.controller.tracks if show_hidden or not track.hidden]
             if (
                 self.adventure_workspace_delegate is not None
                 and self.controller.track_load_timer is not None
@@ -2046,8 +2205,11 @@ class PlotView(NSView):
                 ]
             return tracks
         if self.adventure_workspace_delegate is not None:
-            return list(self.controller.tracks) if show_hidden else self.controller.visible_tracks()
-        sequence = self.track_sequence()
+            preview = getattr(getattr(self, "inspector", None), "track", None)
+            return [track for track in self.controller.tracks
+                    if show_hidden or not track.hidden or track is preview]
+        preview = getattr(getattr(self, "inspector", None), "track", None)
+        sequence = [track for track in self.track_sequence() if not track.hidden or track is preview]
         if not sequence:
             return []
         self.track_index = max(0, min(self.track_index, len(sequence) - 1))
@@ -2301,17 +2463,23 @@ class PlotView(NSView):
     def interactive_tile_provider_cache_key(self):
         provider = str(self.controller.map_provider or "osm").strip().casefold()
         if provider == "custom":
-            return f"custom:{str(self.controller.custom_map_url or '').strip()}"
+            return f"custom:{tile_key(str(self.controller.custom_map_url or '').strip())}"
+        if provider_requires_credential(provider):
+            style = getattr(self.controller, "geoapify_style", "osm-bright") if provider == "geoapify" else ""
+            return f"{provider}:{self.controller.map_credential_id}" + (f":{style}" if style else "")
         return provider
 
     def interactive_world_ocean_cache_key(self):
-        return self.interactive_tile_provider_cache_key()
+        provider = str(self.controller.map_provider or "osm").strip().casefold()
+        return f"{provider}:{getattr(self.controller, 'geoapify_style', 'osm-bright')}" if provider == "geoapify" else provider
 
     def ensure_interactive_tile_store_provider(self):
         provider_key = self.interactive_tile_provider_cache_key()
         if provider_key == self.interactive_tile_store_provider_key:
             return provider_key
         self.interactive_tiles.clear()
+        if getattr(self, "interactive_tile_fresh_until", None) is not None:
+            self.interactive_tile_fresh_until.clear()
         self.interactive_tile_target_keys.clear()
         self.interactive_tile_store_provider_key = provider_key
         self.interactive_world_ocean_provider_key = ""
@@ -2334,6 +2502,8 @@ class PlotView(NSView):
             if removable is None:
                 break
             self.interactive_tiles.pop(removable, None)
+            if getattr(self, "interactive_tile_fresh_until", None) is not None:
+                self.interactive_tile_fresh_until.pop(removable, None)
 
     def interactive_world_ocean_color(self):
         provider_key = self.interactive_world_ocean_cache_key()
@@ -2371,6 +2541,7 @@ class PlotView(NSView):
         attribution = provider_attribution(
             self.controller.map_provider,
             self.controller.custom_map_attribution,
+            getattr(self.controller, "geoapify_style", "osm-bright"),
         )
         if attribution:
             width = min(bounds.size.width - 12.0, max(130.0, len(attribution) * 6.2 + 12.0))
@@ -2515,7 +2686,9 @@ class PlotView(NSView):
                 track,
                 self.controller.display_track_geometry(track, overview_point_limit)
                 if self.mode == "overview" and track.nr not in selected
-                else self.controller.display_processed_track(track),
+                else (self.controller.geometry_for_track_feedback(track)
+                      if hasattr(self.controller, "geometry_for_track_feedback")
+                      else self.controller.display_processed_track(track)),
             )
             for track in tracks
         ]
@@ -2531,7 +2704,7 @@ class PlotView(NSView):
             color = cocoa_track_color(track, getattr(self.controller, "project_parameters", None))
             for segment in processed.segments:
                 if draw_base and not selected_overlay:
-                    self.draw_track(segment.points, transformer, color, 3.5, track.hidden)
+                    self.draw_track(segment.points, transformer, color, 3.5, not track_contributes(track))
                 self.draw_segment_end_caps(segment.points, transformer)
         self.draw_selected_tracks_overlay(transformer, processed_tracks)
 
@@ -2541,8 +2714,8 @@ class PlotView(NSView):
         selected = set(self.controller.selected_nrs)
         if not selected:
             return
-        show_hidden = bool(getattr(self.adventure_workspace_delegate, "show_hidden_tracks", False))
-        tracks = [track for track in self.controller.tracks if track.nr in selected and (show_hidden or not track.hidden)]
+        candidates = [track for track, _ in processed_tracks] if processed_tracks is not None else PlotView.display_tracks(self)
+        tracks = [track for track in candidates if track.nr in selected]
         geometry_by_number = (
             {track.nr: processed for track, processed in processed_tracks}
             if processed_tracks is not None else None
@@ -2563,8 +2736,9 @@ class PlotView(NSView):
                 processed = self.controller.display_processed_track(track)
             for segment in processed.segments:
                 color = cocoa_track_color(track, getattr(self.controller, "project_parameters", None))
-                self.draw_track(segment.points, transformer, NSColor.whiteColor(), 8.5, track.hidden)
-                self.draw_track(segment.points, transformer, color, 6.0, track.hidden)
+                # Both strokes use the same screen-space simplification.
+                self.draw_track(segment.points, transformer, NSColor.whiteColor(), 8.5, not track_contributes(track))
+                self.draw_track(segment.points, transformer, color, 6.0, not track_contributes(track))
 
     def draw_overview_endpoint_markers(self, transformer):
         if self.mode != "overview":
@@ -2615,10 +2789,10 @@ class PlotView(NSView):
             point = points[len(points) // 2]
             x, y = transformer(point)
             if track.track_number is not None:
-                self.draw_label_box(str(track.track_number), x + 8, y + 8)
+                self.draw_label_box(f"Order #{track.track_number}", x + 8, y + 8)
 
     def draw_track_start_end_markers(self, track: TrackRecord, transformer):
-        points = self.controller.display_processed_track(track).points
+        points = self.controller.geometry_for_track_feedback(track).points
         if not points:
             return
         endpoint_rows = [("Start", points[0], points[1] if len(points) > 1 else None)]
@@ -2718,7 +2892,8 @@ class PlotView(NSView):
     def draw_media_markers(self, track: TrackRecord, transformer, bounds):
         selected_element = self.cursor[1].element if self.cursor is not None else None
         self.photo_thumbnail_hit_targets = []
-        if not self.show_media_markers:
+        if not self.show_media_markers or (getattr(self.controller, "selection_detail_pending", False)
+                                          and track.nr in self.controller.selected_nrs):
             return
         linked = self.linked_media_for_track(track)
         linked.sort(
@@ -2759,14 +2934,14 @@ class PlotView(NSView):
                 (NSMakeRect(left - 3, bottom - 3, width + 6, height + 6), track, _index, path)
             )
 
-    def draw_selection_overlay(self, transformer):
+    def draw_selection_overlay(self, transformer, displayed_tracks=None):
         if self.mode != "track" and self.adventure_workspace_delegate is None:
             return
         track = self.cursor[2] if self.cursor is not None else None
         if track is None:
             selected = self.controller.selected_tracks()
             track = selected[0] if len(selected) == 1 else None
-        if track is None:
+        if track is None or (displayed_tracks is not None and track not in displayed_tracks):
             return
         for start, end in self.selected_ranges_for_track(track):
             self.draw_selected_point_range(track, transformer, start, end)
@@ -3012,7 +3187,8 @@ class PlotView(NSView):
             metric_parts.append(f"Duration: {format_duration(metrics['duration'], allow_days=True)}")
         if metrics.get("speed_kmh") is not None:
             metric_parts.append(f"Avg: {format_speed(metrics.get('speed_kmh'))}")
-        rows = ["   ".join(point_parts), f"{track.display_label}: {track.name}", "   ".join(metric_parts)]
+        identity = getattr(self.controller, "table_track_ids", {}).get(track.nr)
+        rows = ["   ".join(point_parts), track_info_heading(track, identity), "   ".join(metric_parts)]
         if metrics.get("start_time") is not None and metrics.get("end_time") is not None:
             rows.append(
                 "Track time: "
@@ -3108,7 +3284,7 @@ class PlotView(NSView):
             "m / Shift-click: set square marker; M: swap marker and cursor",
             "overview double-click: open the Track Table",
             "double-click track point: open the waypoint inspector",
-            "overview: n toggles track numbers",
+            "overview: n toggles Sort Order labels",
             "Cmd-Z / Shift-Cmd-Z: undo / redo the last track edit",
             "Cmd-X: cut the track after the current cursor point",
             "point table: Cmd-I / Shift-Cmd-I inserts after / before",
@@ -4860,35 +5036,49 @@ class PlotView(NSView):
         self.interactive_tile_target_keys = {
             (tile.zoom, tile.x, tile.y) for tile in target_tiles
         }
+        fresh_until = getattr(self, "interactive_tile_fresh_until", {})
+        now = time.time()
+        controller = self.controller
+        loader = viewport_tile_loader(
+            provider=controller.map_provider, cache_dir=controller.tile_cache_dir,
+            timeout_seconds=controller.map_request_timeout_seconds,
+            custom_url=controller.custom_map_url, custom_attribution=controller.custom_map_attribution,
+            maximum_zoom=controller.maximum_map_zoom, credential_id=controller.map_credential_id,
+            geoapify_style=getattr(controller, "geoapify_style", "osm-bright"),
+        )
         for tile in target_tiles:
             key = (tile.zoom, tile.x, tile.y)
             pending_key = (generation, key)
-            if key in self.interactive_tiles or pending_key in self.interactive_tile_futures:
+            if (key in self.interactive_tiles and fresh_until.get(key, float("inf")) > now
+                    or pending_key in self.interactive_tile_futures):
                 continue
-            future = self.interactive_tile_executor.submit(
-                load_tile_png,
-                tile,
-                provider=self.controller.map_provider,
-                cache_dir=self.controller.tile_cache_dir,
-                timeout_seconds=self.controller.map_request_timeout_seconds,
-                custom_url=self.controller.custom_map_url,
-                custom_attribution=self.controller.custom_map_attribution,
-                maximum_zoom=self.controller.maximum_map_zoom,
-                credential_id=self.controller.map_credential_id,
-            )
+            cancel_event = self.interactive_tile_cancel_event
+            probe = key not in self.interactive_tiles
+            if not probe and self.interactive_tile_transfers_blocked == generation:
+                continue
+            executor = self.interactive_cache_executor if probe else self.interactive_tile_executor
+            future = executor.submit(loader, tile, cache_probe=probe, cancel_event=cancel_event)
+            if probe:
+                # Keep the resolved provider with the Future rather than in the AppKit message.
+                future.network_loader = loader
             self.interactive_tile_futures[pending_key] = future
             future.add_done_callback(
                 lambda completed, tile_key=key, expected_generation=generation, expected_provider=provider_key: self.deliver_interactive_tile(
-                    tile_key,
-                    expected_generation,
-                    expected_provider,
-                    completed,
+                    tile_key, expected_generation, expected_provider, completed,
                 )
             )
 
     def deliver_interactive_tile(self, key, generation, provider_key, future):
+        if future.cancelled():
+            return
         try:
-            png_data = future.result()
+            result = future.result()
+            if result is None:
+                self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "installInteractiveTile:", {"key": key, "generation": generation,
+                                                 "provider_key": provider_key, "cache_miss": True}, False)
+                return
+            png_data, fresh_until = result
             ocean_samples = sample_world_ocean_rgb_from_png(
                 png_data,
                 TileCoordinate(*key),
@@ -4901,6 +5091,8 @@ class PlotView(NSView):
                 "ocean_samples": ocean_samples,
                 "error": "",
             }
+            if fresh_until is not None:
+                payload["fresh_until"] = fresh_until
         except Exception as exc:
             payload = {
                 "key": key,
@@ -4923,9 +5115,19 @@ class PlotView(NSView):
             return
         key = tuple(payload.get("key") or ())
         generation = int(payload.get("generation", -1))
-        self.interactive_tile_futures.pop((generation, key), None)
+        probe = self.interactive_tile_futures.pop((generation, key), None)
         provider_key = str(payload.get("provider_key") or "")
         if provider_key != self.interactive_tile_provider_cache_key():
+            return
+        if payload.get("cache_miss"):
+            loader = getattr(probe, "network_loader", None)
+            if (loader is not None and generation == self.interactive_tile_generation
+                    and self.interactive_tile_transfers_blocked != generation):
+                future = self.interactive_tile_executor.submit(
+                    loader, TileCoordinate(*key), cancel_event=self.interactive_tile_cancel_event,
+                )
+                self.interactive_tile_futures[(generation, key)] = future
+                future.add_done_callback(lambda completed: self.deliver_interactive_tile(key, generation, provider_key, completed))
             return
         error = str(payload.get("error") or "")
         if error:
@@ -4934,14 +5136,21 @@ class PlotView(NSView):
                 and self.interactive_provider_failed_generation != generation
             ):
                 self.interactive_provider_failed_generation = generation
-                self.controller.set_status(f"Map tile unavailable: {error}")
-                if "HTTP 403" in error or "HTTP 429" in error or "blocked tile access" in error:
-                    self.cancel_interactive_tile_requests(shutdown=False)
+                self.controller.status_label.setStringValue_(f"Map tile unavailable: {error}")
+            if (generation == self.interactive_tile_generation
+                    and any(token in error for token in ("HTTP 403", "HTTP 429", "blocked tile access"))):
+                # Stop further transfers but let independent cache reads paint.
+                self.interactive_tile_transfers_blocked = generation
+                self.interactive_tile_cancel_event.set()
             return
         image = nsimage_from_png_bytes(bytes(payload.get("png") or b""))
         if image is None:
             return
         self.remember_interactive_tile(key, image)
+        if "fresh_until" in payload:
+            self.interactive_tile_fresh_until[key] = float(payload["fresh_until"])
+        else:
+            self.interactive_tile_fresh_until.pop(key, None)
         if not self.interactive_tiles_active:
             return
         tile = TileCoordinate(*key)
@@ -4960,6 +5169,9 @@ class PlotView(NSView):
         if self.interactive_tile_timer is not None:
             self.interactive_tile_timer.invalidate()
             self.interactive_tile_timer = None
+        if hasattr(self, "interactive_tile_cancel_event"):
+            self.interactive_tile_cancel_event.set()
+            self.interactive_tile_cancel_event = threading.Event()
         for future in list(self.interactive_tile_futures.values()):
             future.cancel()
         self.interactive_tile_futures.clear()
@@ -4974,6 +5186,7 @@ class PlotView(NSView):
             self.interactive_tile_target_keys.clear()
             self.interactive_tile_executor.shutdown(wait=False, cancel_futures=True)
             self.interactive_tile_executor = None
+            self.interactive_cache_executor.shutdown(wait=False, cancel_futures=True)
 
     def recommended_tile_zoom(self, extent: dict) -> int:
         bounds = self.bounds()
@@ -5011,6 +5224,7 @@ class PlotView(NSView):
             self.setNeedsDisplay_(True)
             return
         self.interactive_tiles.clear()
+        self.interactive_tile_fresh_until.clear()
         self.interactive_tile_target_keys.clear()
         self.set_interactive_viewport(dict(extent), self.recommended_tile_zoom(extent))
         self.cursor = None
@@ -5630,14 +5844,21 @@ class ElevationProfileView(NSView):
         # Map-first views also draw neighbouring tracks. The single-track
         # profile must follow the active subject, not that background list.
         track = self.current_track()
-        return [track] if track is not None else []
+        workspace = getattr(self.plot_view, "adventure_workspace_delegate", None)
+        preview = getattr(getattr(self.plot_view, "inspector", None), "track", None)
+        return [track] if track is not None and (not getattr(track, "hidden", False)
+            or getattr(workspace, "show_hidden_tracks", False) or track is preview) else []
 
     def profile_data(self):
         rows = []
         track_ranges = {}
         total_distance = 0.0
         for track in self.profile_tracks():
-            processed = self.controller.display_processed_track(track)
+            processed = (self.controller.profile_geometry_if_ready(track)
+                         if hasattr(self.controller, "profile_geometry_if_ready")
+                         else self.controller.display_processed_track(track))
+            if processed is None:
+                continue
             if not processed.points:
                 continue
             start_distance = total_distance
@@ -5947,7 +6168,7 @@ class ElevationProfileView(NSView):
                 return
             track_color(track).setStroke()
             path.setLineWidth_(3.0 if track.nr in selected_tracks else 2.0)
-            if track.hidden:
+            if not track_contributes(track):
                 path.setLineDash_count_phase_([5., 4.], 2, 0.)
             path.stroke()
 
@@ -7750,6 +7971,7 @@ class TrackInspectorController(NSObject):
             view.inspector = self
             self.plot_view = view
             view.setNeedsDisplay_(True)
+            self.parent.refresh_elevation_profile_for_plot_view(view)
 
     @objc.IBAction
     def savePng_(self, _sender):
@@ -7888,7 +8110,9 @@ class TrackInspectorController(NSObject):
                 point = points[index]
                 if index != selected[0]:
                     elapsed_hours += self.processed_distance_between_rows(previous_index, index) / interpolated_speed
-                get_or_create_point_time(point.element).text = format_gpx_time(first_point.time + timedelta(hours=elapsed_hours))
+                if index not in (selected[0], selected[-1]):
+                    get_or_create_point_time(point.element).text = format_gpx_time(first_point.time + timedelta(hours=elapsed_hours))
+                    set_point_time_origin(point.element, "manual")
                 previous_index = index
             if 0 in selected:
                 self.sync_track_start_time_from_first_point()
@@ -7915,7 +8139,8 @@ class TrackInspectorController(NSObject):
                 if index != selected[0]:
                     segment_speed = self.speed_for_segment(previous, point, speed_mode, velocity)
                     elapsed_hours += self.processed_distance_between_rows(previous_index, index) / segment_speed
-                get_or_create_point_time(point.element).text = format_gpx_time(anchor_time + timedelta(hours=elapsed_hours))
+                    get_or_create_point_time(point.element).text = format_gpx_time(anchor_time + timedelta(hours=elapsed_hours))
+                    set_point_time_origin(point.element, "manual")
                 previous = point
                 previous_index = index
         else:
@@ -7927,7 +8152,8 @@ class TrackInspectorController(NSObject):
                 if index != selected[-1]:
                     segment_speed = self.speed_for_segment(point, previous, speed_mode, velocity)
                     elapsed_hours += self.processed_distance_between_rows(index, previous_index) / segment_speed
-                get_or_create_point_time(point.element).text = format_gpx_time(anchor_time - timedelta(hours=elapsed_hours))
+                    get_or_create_point_time(point.element).text = format_gpx_time(anchor_time - timedelta(hours=elapsed_hours))
+                    set_point_time_origin(point.element, "manual")
                 previous = point
                 previous_index = index
         if 0 in selected:
@@ -8050,7 +8276,7 @@ class TrackInspectorController(NSObject):
             "Command-I inserts a waypoint after the selected rows; Shift-Command-I inserts before them. Interior points are placed halfway between their neighbors. At a track end, the last two points are extrapolated. Command-C, Command-X, and Command-V copy, cut, and paste complete GPX waypoint data. Drag selected table rows to reorder them inside the same GPX segment. A thin separator marks every cut connection. The right-click menu can cut a connection or join the adjoining segment endpoints again, and also provides Duplicate, Fit Map, Split Track Above, and Readjust Time.\n\n"
             "Plot Track opens the track map. When this inspector and the map are both open, selecting points in the table highlights them on the map; clicking the map selects the nearest waypoint here. If a map marker is active, the selected range is shown in red. A new manual table selection replaces the active map-marker range.\n\n"
             "On the track map, right-click a waypoint or segment for editing, centering, coordinate display, insertion, pasting, and connection-cut commands. Cutting a connection creates a GPX segment boundary but keeps one track; short perpendicular marks show segment ends, and selecting either adjoining endpoint allows the segments to be joined again. Press m or Shift-click to start a marked range. Right-click its red line to copy, cut, or delete it, or hold it for one second and drag all selected points together. Hold an unselected waypoint or connecting segment to move or insert one point. A normal drag or two-finger trackpad scroll pans the map, Option-drag pans immediately, Option-arrow pans by part of the window, and the mouse wheel or a trackpad pinch zooms. Press Escape while dragging to cancel, or otherwise to hide point information. Shift-Z fits the map to the complete current track after points have moved beyond the old map boundary.\n\n"
-            "Split Track Above moves the selected waypoint and all following waypoints into a new track. Readjust Time recalculates selected waypoint timestamps from the first selected timestamp and the velocity field. Save keeps inspector edits in memory; Save & Exit keeps them and closes this window. The main editor Save writes everything to disk.",
+            "Split Track Above moves the selected waypoint and all following waypoints into a new track. Readjust Time recalculates timestamps forward from the first selected point, backward from the last, or between two endpoints. Recalculated times are marked Manual; unchanged reference times keep their original source. Save keeps inspector edits in memory; Save & Exit keeps them and closes this window. The main editor Save writes everything to disk.",
         )
 
     @objc.IBAction
@@ -8117,13 +8343,31 @@ class GPXEditorPdfSummaryWindowDelegate(NSObject):
 
 
 def export_prepared_summary_pdf(path, snapshot, renderer, cancel, progress):
+    """Compatibility entry point for callers explicitly requesting a PDF."""
+    return export_prepared_summary(path, snapshot, renderer, cancel, progress, output_format="pdf")
+
+
+def export_prepared_summary(path, snapshot, renderer, cancel, progress, *, output_format):
+    root = renderer.tile_cache_dir if isinstance(renderer, PDFMapRenderer) else None
+    tracker = progress if isinstance(progress, ReportProgress) else None
     try:
-        if renderer is not None:
-            renderer.prepare_checkpoint_data()
-        return export_summary_pdf(path, snapshot, map_pages=renderer.write_pages if renderer else None,
-                                  cancel=cancel, progress=progress)
+        if output_format == "docx":
+            from gpx_word_summary import export_summary_docx, require_word_export
+            require_word_export()
+        with cache_in_use(root) if root is not None else nullcontext():
+            if renderer is not None:
+                renderer.prepare_checkpoint_data()
+            if tracker is not None:
+                tracker.start_content(len(renderer.map_jobs()) if renderer else 0)
+            if output_format == "docx":
+                return export_summary_docx(path, snapshot, renderer=renderer, cancel=cancel, progress=progress)
+            return export_summary_pdf(path, snapshot, map_pages=renderer.write_pages if renderer else None,
+                                      cancel=cancel, progress=progress)
     except TileRequestCancelled as exc:
-        raise PDFExportCancelled("PDF map downloading was cancelled.") from exc
+        raise PDFExportCancelled("Report map downloading was cancelled.") from exc
+    finally:
+        if root is not None:
+            schedule_maintenance(root)
 
 
 class PDFMapRenderer:
@@ -8133,7 +8377,7 @@ class PDFMapRenderer:
         "processing_parameter_signature", "processed_track", "display_processed_track",
         "extent_for_track_records", "fit_extent_to_aspect",
         "effective_tile_zoom_for_limit", "tile_diagnostics", "map_tile_urls", "map_tile_urls_for_provider",
-        "cached_tile_urls", "missing_map_tile_count", "add_basemap_with_timeout",
+        "missing_map_tile_count", "add_basemap_with_timeout",
         "make_pdf_map_figure", "draw_pdf_elevation_profile", "draw_pdf_profile_time_ticks",
         "pdf_distance_at_elapsed", "profile_time_tick_step", "profile_short_elapsed_label",
         "draw_pdf_profile_scale_bar", "draw_pdf_start_end_labels", "draw_pdf_overview_labels",
@@ -8150,17 +8394,20 @@ class PDFMapRenderer:
             "pdf_document_dpi", "pdf_map_dpi", "pdf_overview_zoom", "pdf_track_zoom",
             "pdf_maximum_map_tiles", "maximum_map_zoom", "map_provider",
             "output_map_provider", "custom_map_url", "custom_map_attribution",
-            "map_credential_id", "map_request_timeout_seconds", "elevation_headroom_fraction", "debug",
+            "map_credential_id", "map_request_timeout_seconds", "debug",
         ):
             setattr(self, name, getattr(source, name))
-        pdf_provider = self.project_parameters.get("pdf.map_provider", "output")
-        if pdf_provider != "output":
-            self.output_map_provider = pdf_provider
+        self.output_map_provider, self.geoapify_style = effective_map_source(
+            {**self.project_parameters, "maps.output_provider": self.output_map_provider}, "report"
+        )
         self.map_tile_attempts = 3
         self.map_minimum_read_timeout = 0.0 if self.output_map_provider == "osm" else 30.0
         self.map_wait_for_network = False
-        self.geoapify_style = self.project_parameters.get("pdf.geoapify_style", "osm-bright")
-        self.cached_map_tile_urls = None
+        self.map_pause_on_transfer_failure = False
+        self.map_work_offline = options.work_offline
+        self.map_retry_requested = threading.Event()
+        self.tile_render_batch = TileRenderBatch() if self.output_map_provider == "geoapify" else None
+        self.snapshot_staging = None
         map_count = int(options.include_overview) + (len(tracks) if options.include_track_maps else 0)
         self.map_cache_only = self.output_map_provider == "osm" and map_count > 1
         self.overview_numbers = False  # Labels come from saved formatting, not an open map window.
@@ -8176,11 +8423,10 @@ class PDFMapRenderer:
         self.checkpoint_cache = {}
         self.checkpoint_sidecar_path = checkpoint_sidecar_path
         self.checkpoint_project_directory = media_context.get("project_directory")
-        self.page_continuation = None
         self.track_context = {}
         cumulative, previous = 0.0, None
         for item in getattr(source, "tracks", tracks):
-            if not item.hidden:
+            if track_contributes(item):
                 length = item.metrics.get("length_km")
                 cumulative = cumulative + float(length) if cumulative is not None and length is not None else None
             gap = None
@@ -8194,6 +8440,8 @@ class PDFMapRenderer:
         if media_context.get("project_directory"):
             directories.add(Path(media_context["project_directory"]) / "trackimages")
         self.background_directories = tuple(sorted(directories))
+        self.map_snapshots = (ReportMapSnapshots(Path(self.checkpoint_project_directory) / ".mycamino" / "map-snapshots")
+                              if self.output_map_provider == "geoapify" and self.checkpoint_project_directory else None)
         self.tracks = []
         for track in tracks:
             record = TrackRecord(
@@ -8206,7 +8454,7 @@ class PDFMapRenderer:
             )
             name = record.element.find("gpx:name", NS)
             if name is not None:
-                name.text = report_name(track.name, options.name_prefix)
+                name.text = report_name(name.text, options.name_prefix)
             self.tracks.append(record)
         # Detached names are formatted once; overview labels must not strip again.
         self.project_parameters["pdf.remove_name_prefix"] = ""
@@ -8236,11 +8484,28 @@ class PDFMapRenderer:
         check_cancelled(self.cancel)
         self.progress(message)
 
-    def pdf_track_summary_text(self, mode, tracks, title):
-        visible = [track for track in tracks if not track.hidden]
-        length = sum(track.metrics.get("length_km", 0) for track in visible)
-        duration = sum((track.metrics.get("duration") or timedelta() for track in visible), timedelta())
-        return f"{len(tracks)} track(s) | Length {length:.1f} km | Duration {format_total_duration(duration)}"
+    def tile_progress(self, kind):
+        if isinstance(self.progress, ReportProgress):
+            self.progress.tile(kind)
+
+    def report_format_name(self):
+        return "Word" if self.options.output_format == "docx" else "PDF"
+
+    @property
+    def language(self):
+        return self.options.language
+
+    def has_report_profile(self, tracks, enabled):
+        elevations = (point.elevation_m for track in tracks for point in self.processed_track(track).points
+                      if point.elevation_m is not None and math.isfinite(point.elevation_m))
+        return enabled and next(elevations, None) is not None and next(elevations, None) is not None
+
+    def overview_page(self, tracks, figure, *, word=False, elevation_profile=None):
+        summary = (summary_track(track, index, self.track_ids) for index, track in enumerate(tracks, 1))
+        enabled = (getattr(self, "overview_elevation_profile", self.options.elevation_profile)
+                   if elevation_profile is None else elevation_profile)
+        return plan_overview_page(figure, summary, profile=self.has_report_profile(tracks, enabled),
+                                  language=self.language, word=word)
 
     def checkpoints_for_track(self, track):
         if not self.project_parameters.get("pdf.checkpoints", True):
@@ -8253,18 +8518,35 @@ class PDFMapRenderer:
                 or self.project_parameters.get("pdf.checkpoint_places", True)
             ):
                 if self.media_index is None:
-                    self.set_status("Reading existing place and weather sidecars for the PDF (no lookups).")
-                    self.media_index = PDFMediaIndex(self.media_directories, self.media_control_file, self.cancel)
+                    self.set_status("Reading existing place and weather sidecars for the report (no lookups).")
+                    self.media_index = PDFMediaIndex(self.media_directories, self.media_control_file, self.cancel,
+                                                     progress=self.checkpoint_sidecar_progress)
                 markers = self.media_index.enrich(markers, self.project_parameters)
             self.checkpoint_cache[track.nr] = markers
         return self.checkpoint_cache[track.nr]
 
-    def track_panel(self, track, figure, width_inches):
-        if not self.project_parameters.get("pdf.track_info", True):
-            return None
-        statistics = track_statistics(track, *self.track_context.get(track.nr, (None, None))) \
+    def track_page(self, track, figure, title=None, *, word=False, elevation_profile=None):
+        processed = self.processed_track(track)
+        profile = self.options.elevation_profile if elevation_profile is None else elevation_profile
+        has_profile = self.has_report_profile((track,), profile)
+        statistics = track_statistics(track, *self.track_context.get(track.nr, (None, None)), language=self.language) \
             if self.project_parameters.get("pdf.track_statistics", True) else ()
-        return measure_panel(figure, width_inches, statistics, self.checkpoints_for_track(track), self.project_parameters)
+        symbol = (track.track_type, track_color(track, self.project_parameters)) if track.track_type != "unassigned" else None
+        # Standard report pages use the actual name; TrackRecord.name can
+        # substitute "Unnamed track", which is not an exported heading element.
+        use_track_identity = title is None or self.project_parameters.get("pdf.stage_heading_identity", "both") != "both"
+        identity = ((track.element.findtext("gpx:name", default="", namespaces=NS) or "",
+                     track.stage_number, self.track_ids.get(track.nr)) if use_track_identity else None)
+        return plan_track_page(figure, title, track, statistics, self.checkpoints_for_track(track), processed,
+                               self.project_parameters, profile=has_profile, language=self.language, word=word, symbol=symbol,
+                               identity=identity)
+
+    def checkpoint_sidecar_progress(self, current, total):
+        message = f"Checking existing media sidecars: {current:,} of {total:,}"
+        if isinstance(self.progress, ReportProgress) and self.progress.snapshot().phase == "Preparing checkpoints":
+            self.progress.phase_detail(current, total, message)
+        else:
+            self.set_status(message)
 
     def prepare_checkpoint_data(self):
         if (self.checkpoint_sidecar_path is None or not self.options.include_track_maps
@@ -8274,11 +8556,19 @@ class PDFMapRenderer:
                         or self.project_parameters.get("pdf.checkpoint_weather", True))):
             return
         markers, counts = [], []
+        if isinstance(self.progress, ReportProgress):
+            self.progress.start_phase("Preparing checkpoints", len(self.tracks) + 1,
+                                      "Checking route points and existing metadata")
         for track in self.tracks:
+            check_cancelled(self.cancel)
             values = self.checkpoints_for_track(track)
             counts.append((track.nr, len(values)))
             markers.extend(values)
+            if isinstance(self.progress, ReportProgress):
+                self.progress.advance_phase()
         if not markers:
+            if isinstance(self.progress, ReportProgress):
+                self.progress.advance_phase()
             return
         def key():
             return read_provider_credential("open-meteo", str(self.project_parameters.get("weather.credential_id", "default")))
@@ -8289,72 +8579,178 @@ class PDFMapRenderer:
         except (OSError, ValueError) as exc:
             self.set_status(f"Adventure checkpoint cache unavailable: {exc}; using this report's sidecar.")
         result = enrich_checkpoints(markers, self.media_index, self.project_parameters, sidecar_path,
-                                    cancel=self.cancel, progress=self.set_status, weather_key=key)
+                                    cancel=self.cancel, progress=self.set_status, weather_key=key,
+                                    work_progress=(self.progress.phase_detail if isinstance(self.progress, ReportProgress) else None))
         offset = 0
         for number, count in counts:
             self.checkpoint_cache[number] = tuple(result[offset:offset + count])
             offset += count
+        if isinstance(self.progress, ReportProgress):
+            self.progress.advance_phase()
 
     def reuse_pdf_background(self, ax, mode, tracks, extent, pixel_size, tile_zoom=None):
         if self.output_map_provider == "custom":
             return False  # A display name cannot identify a custom URL/style.
+        if self.snapshot_staging is not None:
+            return False
+        fingerprints = [processed_track_geometry_fingerprint(self.processed_track(track)) for track in tracks]
+        provider = provider_display_name(self.output_map_provider, self.geoapify_style)
+        bounds = tuple(extent[key] for key in ("min_x", "max_x", "min_y", "max_y"))
+        store = self.map_snapshots
+        if store is not None:
+            saved = store.load(self.geoapify_style, extent, fingerprints, pixel_size, tile_zoom or 0)
+            if saved is not None:
+                image, attribution, captured, _ = saved
+                ax.imshow(image, extent=bounds, origin="upper", interpolation="bilinear", zorder=0)
+                self.draw_snapshot_attribution(ax, attribution)
+                self.set_status("Reusing saved map snapshot from " + captured[:10] + ".")
+                return True
         candidates = []
         for directory in self.background_directories:
             if mode == "track":
                 candidates.extend(sorted(directory.glob(f"{tracks[0].nr:04d}_*.png")))
+                if self.output_map_provider == "geoapify":
+                    candidates.extend(sorted(directory.glob("stage-*.png")))
             else:
                 candidates.extend(path for path in sorted(directory.glob("*.png"))
                                   if not path.name[:1].isdigit())
         if not candidates:
             return False
+        can_crop = self.output_map_provider == "geoapify"
         image = reusable_map_background(
             candidates, mode=mode, extent=extent, pixel_size=pixel_size,
-            fingerprints=[processed_track_geometry_fingerprint(self.processed_track(track)) for track in tracks],
-            provider=provider_display_name(self.output_map_provider, self.geoapify_style),
-            minimum_zoom=tile_zoom,
+            fingerprints=fingerprints, provider=provider,
+            minimum_zoom=tile_zoom, allow_crop=can_crop, with_source=can_crop,
         )
         if image is None:
             return False
-        ax.imshow(image, extent=(extent["min_x"], extent["max_x"], extent["min_y"], extent["max_y"]),
-                  origin="upper", interpolation="bilinear", zorder=0)
-        self.set_status("PDF export: reusing an existing attributed map background.")
+        if can_crop:
+            image, path, metadata = image
+            attribution = provider_attribution("geoapify", geoapify_style=self.geoapify_style)
+            self.draw_snapshot_attribution(ax, attribution)
+            if store is not None:
+                try:
+                    check_cancelled(self.cancel)
+                    captured = datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat()
+                    store.save(self.geoapify_style, extent, fingerprints, pixel_size, int(metadata["effective_zoom"]),
+                               image, bounds, attribution, captured_at=captured)
+                except (OSError, ValueError, KeyError) as exc:
+                    self.set_status(f"Could not keep map snapshot: {exc}")
+        ax.imshow(image, extent=bounds, origin="upper", interpolation="bilinear", zorder=0)
+        if can_crop:
+            self.set_status(f"Reusing saved {provider} slideshow background.")
+        else:
+            self.set_status(f"Reusing an existing attributed {provider} background.")
         return True
 
-    @serialized_plotting
-    def write_pages(self, pdf):
+    def draw_snapshot_attribution(self, ax, attribution):
+        from plot_rendering import draw_basemap_attribution
+
+        draw_basemap_attribution(ax, attribution)
+
+    def remember_pdf_background(self, ax, tracks, extent, pixels, zoom):
+        if self.map_snapshots is None or getattr(self, "map_unstorable", False) or not ax.images:
+            return False
+        image = ax.images[0]
+        check_cancelled(self.cancel)
+        fingerprints = [processed_track_geometry_fingerprint(self.processed_track(track)) for track in tracks]
+        return self.map_snapshots.save(
+            self.geoapify_style, extent, fingerprints, pixels, zoom, image.get_array(), image.get_extent(),
+            provider_attribution("geoapify", geoapify_style=self.geoapify_style), staging=self.snapshot_staging,
+        )
+
+    def map_figure(self, mode, tracks, title, *, word=False, page_layout=None):
         class Figures:
             figure = staticmethod(new_figure)
-            close = staticmethod(lambda figure: figure.clear())
 
-        size = (11.69, 8.27) if self.options.orientation == "landscape" else (8.27, 11.69)
+        size = self.report_page_inches()
         options = {
-            "elevation_profile": self.options.elevation_profile,
+            "elevation_profile": (getattr(self, "overview_elevation_profile", self.options.elevation_profile)
+                                  if mode == "overview" else self.options.elevation_profile),
             "rotate_maps": self.options.rotate_maps,
+            "word": word, "page_layout": page_layout,
         }
+        while True:
+            check_cancelled(self.cancel)
+            try:
+                figure = self.make_pdf_map_figure(size, mode, tracks, title, self.options.orientation, options, Figures)
+                if self.tile_render_batch is not None:
+                    self.tile_render_batch.finish_page()
+                return figure
+            except TileCacheMissError as exc:
+                if not self.map_pause_on_transfer_failure:
+                    raise
+                reason = f"Paused: {title}. {exc}"
+                resume_online = self.map_work_offline
+            except TileTransferPaused as exc:
+                reason = (f"Paused offline: {title}. Waiting for the connection to return."
+                          if network_availability.offline else f"Paused: {title}. {exc}")
+                resume_online = False
+
+            # The serialized renderer has unwound; other maps can render during this wait.
+            was_offline = not resume_online and network_availability.offline
+            can_retry = self.map_pause_on_transfer_failure and isinstance(self.progress, ReportProgress)
+            if not can_retry:
+                raise TileTransferPaused(reason)
+            self.progress.update(message=reason, retry_available=True)
+            while True:
+                check_cancelled(self.cancel)
+                if self.map_retry_requested.wait(.2):
+                    self.map_retry_requested.clear()
+                    if resume_online:
+                        self.map_work_offline = False
+                    break
+                if was_offline and not network_availability.offline:
+                    break
+                if not resume_online and network_availability.offline:
+                    was_offline = True
+            self.progress.update(message=f"Resuming {title}...", retry_available=False,
+                                 cached=0, downloaded=0, revalidated=0, stale=0, unavailable=0, retry=0, shared=0)
+
+    def report_page_inches(self):
+        size = (210 / 25.4, 297 / 25.4)
+        return size[::-1] if self.options.orientation == "landscape" else size
+
+    def map_jobs(self):
         jobs = []
         if self.options.include_overview:
-            jobs.append(("overview", self.tracks, "Overview"))
+            jobs.append(("overview", self.tracks, report_text(self.language, "Overview")))
         if self.options.include_track_maps:
-            jobs.extend(("track", [track], report_stage_title(track, self.tracks, self.track_ids)) for track in self.tracks)
+            jobs.extend(("track", [track], report_stage_title(track.name, track.stage_number, self.track_ids.get(track.nr),
+                                                              label=report_text(self.language, "Stage"))) for track in self.tracks)
+        return jobs
+
+    def write_pages(self, pdf):
+        jobs = self.map_jobs()
+        has_weather = False
         for index, (mode, tracks, title) in enumerate(jobs, 1):
-            self.page_continuation = None
+            if isinstance(self.progress, ReportProgress):
+                self.progress.start_map(index, len(jobs), title)
             self.set_status(f"Rendering map page {index} of {len(jobs)}: {title}")
-            figure = self.make_pdf_map_figure(size, mode, tracks, title, self.options.orientation, options, Figures)
+            page = None
+            if mode == "track":
+                layout_figure = new_figure(figsize=self.report_page_inches(), dpi=self.pdf_document_dpi)
+                page = self.track_page(tracks[0], layout_figure)
+                has_weather |= page.panel.has_weather
+            figure = self.map_figure(mode, tracks, title, page_layout=page)
             try:
                 check_cancelled(self.cancel)
                 if figure is not None:
-                    pdf.savefig(figure, dpi=self.pdf_document_dpi)
+                    with PLOT_RENDER_LOCK:
+                        pdf.savefig(figure, dpi=self.pdf_document_dpi)
             finally:
                 if figure is not None:
                     figure.clear()
-            if self.page_continuation is not None:
-                layout, first_row = self.page_continuation
-                for extra in continuation_figures(size, title, layout, first_row):
-                    try:
-                        check_cancelled(self.cancel)
-                        pdf.savefig(extra, dpi=self.pdf_document_dpi)
-                    finally:
-                        extra.clear()
+            if isinstance(self.progress, ReportProgress):
+                self.progress.finish_unit()
+        if has_weather:
+            self.set_status("Writing weather sources...")
+            appendix = weather_credit_figure(self.report_page_inches(), self.language)
+            try:
+                with PLOT_RENDER_LOCK:
+                    pdf.savefig(appendix)
+            finally:
+                appendix.clear()
 
 
 class GPXEditorController(NSObject):
@@ -8376,7 +8772,7 @@ class GPXEditorController(NSObject):
         self.project_name_needs_metadata_repair = False
         self.last_save_path: Path | None = None
         self.last_load_dir: Path | None = None
-        self.last_pdf_path: Path | None = None
+        self.last_report_path: Path | None = None
         self.last_png_dir: Path | None = None
         self.last_track_export_dir: Path | None = None
         self.pdf_summary_window = None
@@ -8452,6 +8848,12 @@ class GPXEditorController(NSObject):
         self.pending_track_parse_future = None
         self.pending_track_parse_request = None
         self.track_mutations_enabled = True
+        self.track_feedback_timer = None
+        self.selection_refresh_pending = False
+        self.selection_detail_pending = False
+        self.visibility_dirty_ids = set()
+        self.visibility_totals_job = None
+        self.selection_detail_job = None
         self.pending_track_loads: list[TrackRecord] = []
         self.pending_track_load_index = 0
         self.pending_track_load_total = 0
@@ -8488,16 +8890,16 @@ class GPXEditorController(NSObject):
         self._apply_parameter_attributes()
         self.tile_cache_dir = TILE_CACHE_DIR
         self.tile_cache_dir.mkdir(parents=True, exist_ok=True)
-        self.cached_map_tile_urls: set[str] | None = None
         MPL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        self.prune_tile_cache(max_age_seconds=self.map_cache_retention_hours * 3600.0)
+        schedule_maintenance(self.tile_cache_dir, delay_seconds=20.0)
         self.columns = [
             ("row", "Row\n", 56, False),
-            ("nr", "Track\nNumber", 76, False),
-            ("stage", "Stage\n", 62, True),
+            ("nr", "Sort\nOrder", 76, False),
+            ("stage", "Stage\nNumber", 76, True),
             ("track_id", "Track ID\n", 76, False),
-            ("type", "Type\n", 100, False),
+            ("type", "Type\n", 112, False),
             ("show", "Show\n", 58, True),
+            ("count", "Count\n", 58, True),
             ("name", "Name\n", 220, True),
             ("date", "Date & Time\n", 155, True),
             ("length", "Length\n[km]", 92, False),
@@ -8539,18 +8941,19 @@ class GPXEditorController(NSObject):
         self.pdf_overview_zoom = int(values["pdf.overview_zoom"])
         self.pdf_track_zoom = int(values["pdf.track_zoom"])
         self.pdf_maximum_map_tiles = int(values["pdf.maximum_map_tiles"])
-        self.map_provider = str(values["maps.interactive_provider"])
+        self.map_provider, self.geoapify_style = effective_map_source(values, "interactive")
         self.output_map_provider = str(values["maps.output_provider"])
         self.map_credential_id = str(values["maps.credential_id"])
         self.custom_map_url = str(values["maps.custom_url"])
         self.custom_map_attribution = str(values["maps.custom_attribution"])
         self.maximum_map_zoom = int(values["maps.maximum_zoom"])
         self.map_request_timeout_seconds = float(values["maps.request_timeout_seconds"])
-        self.map_cache_retention_hours = float(values["maps.cache_retention_hours"])
 
     def apply_project_parameters(self, settings=None):
         """Apply project-scoped settings to an embedded editor instance."""
         previous_prefix = getattr(self, "project_parameters", {}).get("pdf.remove_name_prefix", "")
+        previous_language = getattr(self, "project_parameters", {}).get("pdf.language", "en")
+        previous_map = effective_map_source(getattr(self, "project_parameters", {}), "interactive")
         previous_processing_signature = self.processing_parameter_signature() if hasattr(
             self, "horizontal_smoothing_distance_m"
         ) else None
@@ -8558,21 +8961,29 @@ class GPXEditorController(NSObject):
         prefix_field = getattr(self, "pdf_summary_name_prefix", None)
         if prefix_field is not None and str(prefix_field.stringValue()) == previous_prefix:
             prefix_field.setStringValue_(self.project_parameters["pdf.remove_name_prefix"])
+        language_menu = getattr(self, "pdf_summary_language_menu", None)
+        languages = tuple(key for key, _title in REPORT_LANGUAGES)
+        if language_menu is not None and language_menu.indexOfSelectedItem() == int(previous_language == "de"):
+            language_menu.selectItemAtIndex_(languages.index(self.project_parameters["pdf.language"]))
         self._apply_parameter_attributes()
+        if previous_map != (self.map_provider, self.geoapify_style):
+            owner = getattr(self, "adventure_workspace_delegate", None)
+            map_view = getattr(owner, "plot_view", None)
+            if map_view is not None and map_view.interactive_tiles_active:
+                map_view.schedule_interactive_tiles(immediate=True)
         timer = getattr(self, "autosave_timer", None)
         if timer is not None:
             timer.invalidate()
             self.autosave_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
                 self.editor_autosave_seconds, self, "autosave:", None, True
             )
-        self.cached_map_tile_urls = None
-        self.prune_tile_cache(max_age_seconds=self.map_cache_retention_hours * 3600.0)
         if self.settings_controller is not None:
             self.settings_controller.update_values(self.project_parameters)
         if previous_processing_signature is not None and previous_processing_signature != self.processing_parameter_signature() and hasattr(self, "track_table"):
             self.invalidate_all_metrics()
             self.refresh_processing_summary()
-            self.schedule_processing_recalculation()
+            if self.tracks:
+                self.schedule_processing_recalculation()
 
     def processing_options(self) -> ProcessingOptions:
         return ProcessingOptions(
@@ -8622,6 +9033,19 @@ class GPXEditorController(NSObject):
         ):
             return track.processed
         return self.processed_track(track)
+
+    def profile_geometry_if_ready(self, track):
+        if track.nr in self.selected_nrs and (self.selection_refresh_pending or self.selection_detail_pending
+                or (self.selection_detail_job is not None and self.selection_detail_job[1] is track)):
+            return track.processed
+        return self.display_processed_track(track)
+
+    def geometry_for_track_feedback(self, track):
+        if track.processed is not None:
+            return track.processed
+        if track.display_geometry:
+            return self.display_track_geometry(track, 320)
+        return self.display_processed_track(track)
 
     def display_track_geometry(
         self, track: TrackRecord, point_limit: int = 320
@@ -8931,7 +9355,7 @@ class GPXEditorController(NSObject):
         )
         self.settings_button.setTarget_(self)
         self.settings_button.setAction_("showSettings:")
-        self.settings_button.setToolTip_("Edit GPX processing, PDF export, and map-service settings.")
+        self.settings_button.setToolTip_(f"Edit GPX Processing, {DIARY_EXPORT_SECTION}, and Map Service settings.")
         apply_liquid_glass_button_style(self.settings_button, compact=True)
         self.root.addSubview_(self.settings_button)
         self.output_field = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 0, 360, FIELD_HEIGHT))
@@ -8990,16 +9414,17 @@ class GPXEditorController(NSObject):
         numeric_columns = {"row", "nr", "stage", "length", "duration", "sum", "distance", "speed", "ascent", "descent", "npoints"}
         for identifier, title, width, editable in self.columns:
             column = NSTableColumn.alloc().initWithIdentifier_(nsstring(identifier))
-            if identifier != "show":
+            if identifier not in {"show", "count"}:
                 column.setDataCell_(make_table_text_cell())
             column.headerCell().setStringValue_(title)
+            column.setHeaderToolTip_(TRACK_COLUMN_HELP[identifier])
             if hasattr(column.headerCell(), "setWraps_"):
                 column.headerCell().setWraps_(True)
             column.headerCell().setFont_(header_font)
             column.headerCell().setAlignment_(0)
             column.dataCell().setFont_(table_font)
             column.dataCell().setAlignment_(1 if identifier in numeric_columns else 0)
-            if identifier == "show":
+            if identifier in {"show", "count"}:
                 checkbox_cell = NSButtonCell.alloc().init()
                 checkbox_cell.setButtonType_(NSButtonTypeSwitch)
                 checkbox_cell.setTitle_("")
@@ -9019,11 +9444,13 @@ class GPXEditorController(NSObject):
         self.root.addSubview_(self.table_scroll)
 
         self.selection_field = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 0, 240, FIELD_HEIGHT))
-        self.selection_field.setPlaceholderString_("Track numbers, e.g. 1,3-5")
-        self.selection_field.setToolTip_("Comma-separated track numbers and ranges. Selection order is preserved where possible.")
+        self.selection_field.setPlaceholderString_("Sort Order, e.g. 1,3-5")
+        self.selection_field.setToolTip_("Comma-separated Sort Order numbers and ranges. Selection order is preserved where possible.")
         self.selection_field.setTarget_(self)
         self.selection_field.setAction_("selectionFieldCommitted:")
         self.root.addSubview_(self.selection_field)
+        self.stage_grouping_hint = NSTextField.labelWithString_(STAGE_GROUPING_HINT)
+        self.root.addSubview_(self.stage_grouping_hint)
 
         button_specs = [
             ("New Track", "newTrack:", "Create an empty editable track."),
@@ -9041,10 +9468,11 @@ class GPXEditorController(NSObject):
             ("Save", "save:", "Save all tracks to the output GPX filename."),
             ("Save & Exit", "saveAndExit:", "Save the GPX file and exit the editor."),
             ("PNG", "savePng:", "Save the current selected-track plot as a PNG image."),
-            ("PDF Summary", "exportPdf:", "Create a printable track summary, with optional maps and elevation profiles."),
+            ("Export", "exportPdf:", "Export a PDF or editable Word report, with optional maps and elevation profiles."),
             ("Sort", "sortByDate:", "Sort by Date & Time using the special distance placement for untimed or zero-duration tracks."),
             ("Select All", "selectAllTracks:", "Select all tracks."),
             ("Invert Selection", "invertTrackSelection:", "Select every unselected track, including hidden tracks."),
+            ("Assign to Stage…", "assignToStage:", STAGE_GROUPING_HINT),
             ("Set Track Type…", "setTrackType:", "Assign a track type to selected or all tracks."),
             ("Select Tracks by Type…", "selectTracksByType:", "Select tracks matching a type."),
             ("Unselect All", "unselectAllTracks:", "Clear the track selection."),
@@ -9074,6 +9502,7 @@ class GPXEditorController(NSObject):
             self.buttons[title] = button
             self.root.addSubview_(button)
 
+        self.update_stage_assignment_button()
         self.status_label = self.make_label("Ready. Add Tracks to begin.", 12, False, 0)
         self.status_label.setBezeled_(True)
         self.status_label.setDrawsBackground_(True)
@@ -9139,6 +9568,7 @@ class GPXEditorController(NSObject):
         self._track_context_item(menu, "Set Track Type…", "setTrackType:", editing and bool(self.tracks))
         self._track_context_item(menu, "Select Tracks by Type…", "selectTracksByType:", bool(self.tracks))
         self._track_context_item(menu, "Invert Selection", "invertTrackSelection:", bool(self.tracks))
+        self._track_context_item(menu, "Assign to Stage…", "assignToStage:", editing and count > 0)
         self._track_context_item(menu, "Inspect Track", "contextInspectTrack:", editing and count == 1)
         self._track_context_item(menu, "Plot Track(s)", "contextPlotTracks:", count > 0)
         self._track_context_item(menu, "Elevation Profile", "contextElevationProfile:", editing and count > 0)
@@ -9197,6 +9627,10 @@ class GPXEditorController(NSObject):
             "hideSelectedTracks:",
             editing and any(not track.hidden for track in selected),
         )
+        self._track_context_item(menu, "Count Selected", "countSelectedTracks:",
+                                 editing and any(not track.count for track in selected))
+        self._track_context_item(menu, "Don't Count Selected", "dontCountSelectedTracks:",
+                                 editing and any(track.count for track in selected))
         menu.addItem_(NSMenuItem.separatorItem())
         self._track_context_item(
             menu, "Set Anchorpoint", "contextSetAnchorpoint:", editing and count > 0
@@ -9289,9 +9723,10 @@ class GPXEditorController(NSObject):
         top -= FIELD_HEIGHT + 10
         self.processing_summary_label.setFrame_(NSMakeRect(PADDING, top - 17, width - 2 * PADDING, 17))
         top -= 21
-        bottom_controls = PADDING + STATUS_HEIGHT + 10 + BUTTON_HEIGHT * 2 + 8
+        bottom_controls = PADDING + STATUS_HEIGHT + 10 + BUTTON_HEIGHT * 2 + 27
         table_height = max(ROW_HEIGHT * 11 + 42, top - bottom_controls)
         self.table_scroll.setFrame_(NSMakeRect(PADDING, bottom_controls, width - 2 * PADDING, table_height))
+        self.stage_grouping_hint.setFrame_(NSMakeRect(PADDING, bottom_controls - 19, width - 2 * PADDING, 18))
         self.configure_track_table_header()
         y = PADDING + STATUS_HEIGHT + 10 + BUTTON_HEIGHT + 8
         self.selection_field.setFrame_(NSMakeRect(PADDING, y, 265, FIELD_HEIGHT))
@@ -9300,10 +9735,11 @@ class GPXEditorController(NSObject):
             "Select All": 88,
             "Unselect All": 108,
             "Invert Selection": 126,
+            "Assign to Stage…": 146,
             "Join Tracks": 104,
             "Inspect Track": 116,
         }
-        for title in ["Select All", "Unselect All", "Invert Selection", "Join Tracks", "Inspect Track"]:
+        for title in ["Select All", "Unselect All", "Invert Selection", "Assign to Stage…", "Join Tracks", "Inspect Track"]:
             button = self.buttons[title]
             width_for_button = selection_widths[title]
             button.setFrame_(NSMakeRect(x, y, width_for_button, BUTTON_HEIGHT))
@@ -9318,7 +9754,7 @@ class GPXEditorController(NSObject):
         exit_width = 112
         quit_width = 72
         right_start = width - PADDING - quit_width - gap - exit_width
-        file_button_widths = [("PDF Summary", 112), ("PNG", 62), ("Plot Overview", 112), ("Plot Track(s)", 112), ("View File", 88)]
+        file_button_widths = [("Export", 112), ("PNG", 62), ("Plot Overview", 112), ("Plot Track(s)", 112), ("View File", 88)]
         fixed_after_output = gap + BUTTON_HEIGHT + sum(gap + button_width for _title, button_width in file_button_widths)
         output_width = min(420, max(180, right_start - gap - x - fixed_after_output))
         self.output_field.setFrame_(NSMakeRect(x, y, output_width, FIELD_HEIGHT))
@@ -9359,13 +9795,14 @@ class GPXEditorController(NSObject):
             self.buttons["Select All"],
             self.buttons["Unselect All"],
             self.buttons["Invert Selection"],
+            self.buttons["Assign to Stage…"],
             self.buttons["Join Tracks"],
             self.buttons["Inspect Track"],
             self.buttons["Set Anchorpoint"],
             self.buttons["Save"],
             self.output_field,
             self.output_browse_button,
-            self.buttons["PDF Summary"],
+            self.buttons["Export"],
             self.buttons["PNG"],
             self.buttons["Plot Overview"],
             self.buttons["Plot Track(s)"],
@@ -9399,6 +9836,7 @@ class GPXEditorController(NSObject):
         self.track_mutations_enabled = bool(enabled)
         for title, button in self.buttons.items():
             button.setEnabled_(enabled or title in {"Help", "Quit"})
+        self.update_stage_assignment_button()
         self.settings_button.setEnabled_(enabled)
         self.project_field.setEnabled_(enabled)
         self.output_field.setEnabled_(enabled)
@@ -9497,6 +9935,7 @@ class GPXEditorController(NSObject):
         if self.editor_close_finalized:
             return
         self.editor_close_finalized = True
+        self.cancel_track_feedback()
         for attribute in ("timing_issues_tool", "timing_estimate_tool"):
             tool = getattr(self, attribute, None)
             if tool is not None:
@@ -9597,40 +10036,11 @@ class GPXEditorController(NSObject):
     def chooseOutputFile_(self, _sender):
         self.save_with_panel()
 
-    def prune_tile_cache(self, max_age_seconds: float):
-        try:
-            prune_contextily_cache(
-                self.tile_cache_dir,
-                self.map_provider,
-                max(0.0, float(max_age_seconds)) / 3600.0,
-            )
-        except OSError as exc:
-            print(f"GPXEditor cache cleanup warning: {exc}", flush=True)
-
     def count_tile_cache_files(self) -> int:
         try:
             return sum(1 for path in self.tile_cache_dir.rglob("*") if path.is_file())
         except OSError:
             return -1
-
-    def cached_tile_urls(self) -> set[str]:
-        if self.cached_map_tile_urls is not None:
-            return self.cached_map_tile_urls
-        urls: set[str] = set()
-        cache_root = self.tile_cache_dir / "contextily" / "tile" / "_fetch_tile"
-        try:
-            for metadata_path in cache_root.glob("*/metadata.json"):
-                try:
-                    metadata = json.loads(metadata_path.read_text())
-                except (OSError, json.JSONDecodeError):
-                    continue
-                tile_url = (metadata.get("input_args") or {}).get("tile_url")
-                if tile_url:
-                    urls.add(str(tile_url).strip("'\""))
-        except OSError:
-            pass
-        self.cached_map_tile_urls = urls
-        return urls
 
     def map_tile_urls(self, cx, diagnostics: dict, zoom: int) -> list[str]:
         return self.map_tile_urls_for_provider(cx, diagnostics, zoom, self.map_provider)
@@ -9654,10 +10064,10 @@ class GPXEditorController(NSObject):
 
     @objc.python_method
     def missing_map_tile_count(self, cx, diagnostics: dict, zoom: int, provider=None) -> int:
-        cached = self.cached_tile_urls()
+        cache = cache_for(self.tile_cache_dir)
         urls = (self.map_tile_urls(cx, diagnostics, zoom) if provider is None else
                 self.map_tile_urls_for_provider(cx, diagnostics, zoom, provider))
-        return sum(1 for url in urls if url not in cached)
+        return sum(not cache.is_fresh(url) for url in urls)
 
     def tile_diagnostics(self, extent: dict, zoom: int) -> dict:
         radius = 6378137.0
@@ -9732,8 +10142,8 @@ class GPXEditorController(NSObject):
         self.undo_stack = self.undo_stack[-10:]
         self.redo_stack.clear()
 
-    def push_visibility_undo(self, before: dict[int, bool], after: dict[int, bool]):
-        self.undo_stack.append(VisibilityUndoEntry(dict(before), dict(after)))
+    def push_visibility_undo(self, before: dict[int, bool], after: dict[int, bool], field="show"):
+        self.undo_stack.append(VisibilityUndoEntry(dict(before), dict(after), field))
         self.undo_stack = self.undo_stack[-10:]
         self.redo_stack.clear()
 
@@ -9806,7 +10216,7 @@ class GPXEditorController(NSObject):
         self.undo_stack = self.undo_stack[-10:]
         self.redo_stack.clear()
 
-    def _reload_visibility_rows(self, changed_numbers: set[int]):
+    def _reload_visibility_rows(self, changed_numbers: set[int], *, flags_only=False):
         indexes = [
             index
             for index, track in enumerate(self.tracks)
@@ -9820,10 +10230,13 @@ class GPXEditorController(NSObject):
             changed_rows.addIndex_(row)
         all_columns = index_set_class.alloc().init()
         for column in range(len(self.columns)):
-            all_columns.addIndex_(column)
+            if not flags_only or self.columns[column][0] in {"show", "count"}:
+                all_columns.addIndex_(column)
         self.track_table.reloadDataForRowIndexes_columnIndexes_(
             changed_rows, all_columns
         )
+        if flags_only:
+            return
 
         sum_column = self.track_table.columnWithIdentifier_(nsstring("sum"))
         if sum_column >= 0:
@@ -9842,10 +10255,23 @@ class GPXEditorController(NSObject):
                 summary_rows, all_columns
             )
 
-    def _notify_workspace_mutation(self, kind, message: str, track_numbers=()):
-        refresh = getattr(self, "refresh_timing_tools", None)
-        if callable(refresh):
+    def _refresh_track_presentation(self):
+        refresh = getattr(self, "on_track_presentation_change", None)
+        if refresh is not None:
             refresh()
+        workspace = getattr(self, "adventure_workspace_delegate", None)
+        if workspace is not None and hasattr(workspace, "refresh_workspace_track_presentation"):
+            workspace.refresh_workspace_track_presentation()
+
+    def _notify_workspace_mutation(self, kind, message: str, track_numbers=()):
+        if kind != MutationKind.VISIBILITY:
+            refresh = getattr(self, "refresh_timing_tools", None)
+            if callable(refresh):
+                refresh()
+        if kind == MutationKind.METADATA:
+            refresh = getattr(self, "on_track_presentation_change", None)
+            if refresh is not None:
+                refresh()
         workspace = getattr(self, "adventure_workspace_delegate", None)
         if workspace is None:
             return
@@ -9861,15 +10287,128 @@ class GPXEditorController(NSObject):
 
     def mark_visibility_changed(self, changed_numbers: set[int], message: str):
         self.dirty = True
-        self._rebuild_table_rows_from_cached_metrics(reload_table=False)
-        self._reload_visibility_rows(set(changed_numbers))
-        self.set_status(message)
-        if hasattr(self.track_table, "displayIfNeeded"):
-            self.track_table.displayIfNeeded()
+        for row, track in zip(self.table_rows, self.tracks):
+            if track.nr in changed_numbers:
+                row["show"] = "no" if track.hidden else "yes"
+                row["count"] = "yes" if track.count else "no"
+        self._reload_visibility_rows(changed_numbers, flags_only=True)
+        self.status_label.setStringValue_(message)
+        self.track_table.displayIfNeeded()
+        self.visibility_dirty_ids.update(changed_numbers)
+        if self.visibility_totals_job is not None:
+            self.visibility_totals_job[0].cancel()
+            self.visibility_totals_job = None
         self._notify_workspace_mutation(
             MutationKind.VISIBILITY, message, changed_numbers
         )
-        self.redraw_open_plot_views()
+        self.schedule_track_feedback()
+
+    def schedule_track_feedback(self):
+        if self.track_feedback_timer is None and not self.editor_close_finalized:
+            self.track_feedback_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                0.02, self, "applyDeferredTrackFeedback:", None, False,
+            )
+
+    def cancel_track_feedback(self):
+        if self.track_feedback_timer is not None:
+            self.track_feedback_timer.invalidate()
+            self.track_feedback_timer = None
+        for job in (self.visibility_totals_job, self.selection_detail_job):
+            if job is not None:
+                job[0].cancel()
+        self.visibility_totals_job = self.selection_detail_job = None
+        self.visibility_dirty_ids.clear()
+        self.selection_refresh_pending = False
+        self.selection_detail_pending = False
+
+    @objc.IBAction
+    def applyDeferredTrackFeedback_(self, _timer):
+        if _timer is not None and _timer != self.track_feedback_timer:
+            return
+        self.track_feedback_timer = None
+        if self.editor_close_finalized:
+            return
+        if self.selection_refresh_pending:
+            self.selection_refresh_pending = False
+            self.selection_detail_pending = True
+            tracks = self.selected_tracks()
+            workspace = getattr(self, "adventure_workspace_delegate", None)
+            if workspace is not None and hasattr(workspace, "workspaceTrackSelectionChanged_"):
+                workspace.workspaceTrackSelectionChanged_(tracks)
+            self.redraw_open_plot_views()
+            self.schedule_track_feedback()
+        elif self.selection_detail_pending or self.selection_detail_job is not None:
+            self.selection_detail_pending = False
+            self._update_selection_detail()
+        if self.visibility_dirty_ids and self.visibility_totals_job is None:
+            self.redraw_open_plot_views()
+            if not any(not track.metrics or track.metrics_dirty for track in self.tracks):
+                snapshot = tuple((track_contributes(track), dict(track.metrics)) for track in self.tracks)
+                future = self.metrics_cache_executor.submit(visibility_totals, snapshot)
+                self.visibility_totals_job = (future, self.table_rows)
+            else:
+                # The in-flight GPX load or recalculation will install new rows.
+                self._finish_visibility_feedback()
+        if self.visibility_totals_job is not None:
+            future, rows = self.visibility_totals_job
+            if future.done():
+                self.visibility_totals_job = None
+                if (rows is self.table_rows and len(rows) == len(self.tracks) + 1
+                        and not future.cancelled() and future.exception() is None):
+                    distances, summary = future.result()
+                    for row, distance in zip(rows, distances):
+                        row["sum"] = distance
+                    rows[-1].update(summary)
+                self._finish_visibility_feedback()
+            else:
+                self.schedule_track_feedback()
+
+    def _finish_visibility_feedback(self):
+        changed = self.visibility_dirty_ids.copy()
+        self.visibility_dirty_ids.clear()
+        self._reload_visibility_rows(changed)
+        self.refresh_timing_tools()
+        self._refresh_track_presentation()
+
+    def _update_selection_detail(self):
+        tracks = self.selected_tracks()
+        track = tracks[0] if len(tracks) == 1 else None
+        job = self.selection_detail_job
+        if job is not None:
+            future, target, element, revision, signature = job
+            if (track is not target or track.element is not element
+                    or revision != getattr(track, "timing_diagnostic_generation", 0)
+                    or signature != self.processing_parameter_signature()):
+                future.cancel()
+                self.selection_detail_job = None
+            elif not future.done():
+                self.schedule_track_feedback()
+                return
+            else:
+                self.selection_detail_job = None
+                if not future.cancelled() and future.exception() is None:
+                    fingerprint, track.processed, track.media_match_fingerprints = future.result()
+                    track.processed_fingerprint = fingerprint
+                    track.processed_signature = signature
+                    self.redraw_open_plot_views()
+                return
+        if (track is None or not track.display_geometry
+                or not any(window is not None and window.isVisible()
+                    for window, _delegate, _view in self.plot_windows)):
+            return
+        if track.processed is not None and track.media_match_fingerprints:
+            return
+        revision = getattr(track, "timing_diagnostic_generation", 0)
+        if self.track_load_timer is not None:
+            self.selection_detail_pending = True
+            self.schedule_track_feedback()
+            return
+        # Reuse the existing worker. A detached snapshot keeps subsequent edits
+        # and project switches from changing the inputs while it runs.
+        future = self.track_load_executor.submit(prepare_selection_detail, copy.deepcopy(track.element),
+                                                 self.processing_options(), track.processed_fingerprint)
+        self.selection_detail_job = (future, track, track.element, revision, self.processing_parameter_signature())
+        self.schedule_track_feedback()
 
     def apply_visibility_states(self, states: dict[int, bool], message: str):
         changed = set()
@@ -9883,11 +10422,30 @@ class GPXEditorController(NSObject):
         if changed:
             self.mark_visibility_changed(changed, message)
 
+    def apply_count_states(self, states, message):
+        changed = set()
+        for track in self.tracks:
+            if track.nr in states and track.count != states[track.nr]:
+                track.set_count(states[track.nr])
+                changed.add(track.nr)
+        if changed:
+            self.mark_visibility_changed(changed, message)
+
+    def change_track_counts(self, tracks, count):
+        before = {track.nr: track.count for track in tracks if track.count != count}
+        if before:
+            after = dict.fromkeys(before, count)
+            self.push_visibility_undo(before, after, "count")
+            self.apply_count_states(after, f"{len(after)} track(s) {'included in' if count else 'excluded from'} totals when shown.")
+
     def mark_dirty(self, message: str, kind=MutationKind.GEOMETRY, track_numbers=()):
         self.dirty = True
         self.recalculate()
         self.set_status(message)
         self._notify_workspace_mutation(kind, message, track_numbers)
+        if kind in {MutationKind.GEOMETRY, MutationKind.TIMING, MutationKind.STRUCTURE}:
+            self.selection_detail_pending = True
+            self.schedule_track_feedback()
 
     def invalidate_track_metrics(self, track: TrackRecord):
         track.timing_diagnostic_generation = getattr(track, "timing_diagnostic_generation", 0) + 1
@@ -9895,6 +10453,7 @@ class GPXEditorController(NSObject):
         track.processed = None
         track.processed_signature = None
         track.processed_fingerprint = None
+        track.media_match_fingerprints = frozenset()
         track.display_geometry = None
         track.display_geometry_cache.clear()
         cache = getattr(track, "point_range_metrics_cache", None)
@@ -10268,6 +10827,8 @@ class GPXEditorController(NSObject):
 
     def validateMenuItem_(self, item):
         action = str(item.action() or "")
+        if action == "assignToStage:":
+            return self.can_assign_to_stage()
         if action in {"inspectTrack:", "plotSelected:", "contextElevationProfile:", "saveSelectedTracksAs:"}:
             return bool(self.selected_tracks())
         if action in {"renumberTracks:", "invertTrackSelection:"}:
@@ -10295,51 +10856,51 @@ class GPXEditorController(NSObject):
         ]
 
     def show_media_for_track_point(self, track: TrackRecord, point_index: int) -> bool:
-        all_paths = []
+        point_rows = {}
         selected_path = None
         source_directory = Path(track.source_file).parent if track.source_file else None
         for index, point in enumerate(track.points()):
             for path in media_paths_for_point(point.element, source_directory):
-                if not path.is_file() or path in all_paths:
+                if not path.is_file():
                     continue
                 if index == point_index and selected_path is None:
                     selected_path = path
-                all_paths.append(path)
-        if not all_paths or selected_path is None:
+                point_rows.setdefault(path, index)
+        if selected_path is None:
             return False
+        point_rows[selected_path] = point_index
+        all_paths = list(point_rows)
         workspace = getattr(self, "adventure_workspace_delegate", None)
-        if workspace is not None:
-            self.media_viewer = workspace.media_viewer
-        if self.media_viewer is None:
-            self.media_viewer = CocoaMediaViewer.alloc().init()
-            if workspace is not None:
-                workspace.media_viewer = self.media_viewer
-        self.media_viewer.show_paths(
+        if workspace is None:
+            workspace = getattr(self, "media_viewer_host", None)
+        viewer = shared_media_viewer(workspace if workspace is not None else self)
+        viewer.show_paths(
             all_paths,
             all_paths.index(selected_path),
-            selection_callback=lambda path: self.highlight_media_path(track, path),
+            selection_callback=lambda path: self.highlight_media_path(track, path, point_rows.get(path)),
         )
         return True
 
-    def highlight_media_path(self, track: TrackRecord, path: Path):
-        selected_path = Path(path).resolve(strict=False)
-        source_directory = Path(track.source_file).parent if track.source_file else None
-        selected_index = None
-        for index, point in enumerate(track.points()):
-            if any(
-                candidate.resolve(strict=False) == selected_path
-                for candidate in media_paths_for_point(point.element, source_directory)
-            ):
-                selected_index = index
-                break
-        for _window, _delegate, view in self.plot_windows:
+    def highlight_media_path(self, track: TrackRecord, path: Path, selected_index=None):
+        if track not in self.tracks:
+            return
+        selected_path = Path(path)
+        workspace = getattr(self, "adventure_workspace_delegate", None)
+        views = [view for _window, _delegate, view in self.plot_windows]
+        if workspace is not None:
+            workspace._viewer_selected_media(selected_path)
+            if workspace.plot_view not in views:
+                views.append(workspace.plot_view)
+        for view in views:
             if not isinstance(view, PlotView):
                 continue
             view.active_media_path = selected_path
-            if selected_index is not None and track in view.display_tracks():
+            if selected_index is not None and view.current_track_for_title() is track:
+                inspector = view.inspector if view.inspector is not None and view.inspector.track is track else None
                 view.move_cursor_to_track_point(
                     track,
                     selected_index,
+                    inspector=inspector,
                     sync_table=True,
                     focus_plot=False,
                 )
@@ -10351,10 +10912,11 @@ class GPXEditorController(NSObject):
     def install_loading_table_rows(self):
         """Install stable rows without calculating a cache miss on AppKit."""
         rows = []
+        identities = self.table_track_ids = track_ids(self.tracks)
         cumulative = 0.0
         for index, track in enumerate(self.tracks, 1):
             metrics = track.metrics if track.metrics and not track.metrics_dirty else None
-            included = not track.hidden
+            included = track_contributes(track)
             if metrics is not None and included:
                 cumulative += float(metrics.get("length_km") or 0.0)
             rows.append(
@@ -10362,7 +10924,11 @@ class GPXEditorController(NSObject):
                     "row": str(index),
                     "nr": str(track.track_number or ""),
                     "_internal_id": track.nr,
+                    "stage": str(track.stage_number or ""),
+                    "track_id": identities[track.nr],
+                    "type": TYPE_LABELS[track.track_type],
                     "show": "no" if track.hidden else "yes",
+                    "count": "yes" if getattr(track, "count", True) else "no",
                     "name": track.name,
                     "date": "Loading…" if metrics is None else format_datetime_local(metrics.get("time")),
                     "length": "…" if metrics is None else f"{metrics['length_km']:.1f}",
@@ -10386,7 +10952,7 @@ class GPXEditorController(NSObject):
         if self.tracks:
             rows.append(
                 {
-                    "row": str(visible_track_count(self.tracks)),
+                    "row": str(sum(map(track_contributes, self.tracks))),
                     "nr": "",
                     "show": "",
                     "name": "Loading track data…",
@@ -10412,21 +10978,21 @@ class GPXEditorController(NSObject):
             return
         self.set_track_selection([nr])
 
-    def set_track_selection(self, identities, *, reveal=None):
+    def set_track_selection(self, identities, *, reveal=None, from_table=False):
         """Publish selection without source edits, metric work, or viewport changes."""
         requested = set(identities)
         selected = [track.nr for track in self.tracks if track.nr in requested]
         if selected == self.selected_nrs:
             return
         self.selected_nrs = selected
-        self.update_selection_field()
-        self.highlight_selected_rows()
+        if not from_table:
+            self.highlight_selected_rows()
         if reveal in selected:
             self.track_table.scrollRowToVisible_(next(index for index, track in enumerate(self.tracks) if track.nr == reveal))
-        workspace = getattr(self, "adventure_workspace_delegate", None)
-        if workspace is not None and hasattr(workspace, "workspaceTrackSelectionChanged_"):
-            workspace.workspaceTrackSelectionChanged_(self.selected_tracks())
-        self.redraw_open_plot_views()
+        self.track_table.setNeedsDisplay_(True)
+        self.update_selection_field()
+        self.selection_refresh_pending = True
+        self.schedule_track_feedback()
 
     def recalculate(self, reload_table: bool = True):
         if self.anchor is None:
@@ -10449,29 +11015,13 @@ class GPXEditorController(NSObject):
     def _rebuild_table_rows_from_cached_metrics(self, reload_table: bool = True):
         """Refresh table rows and totals without reprocessing track geometry."""
         rows: list[dict[str, str]] = []
-        identities = track_ids(self.tracks)
-        cumulative = 0.0
-        values = {"length": [], "duration": [], "speed": [], "moving_speed": [], "ascent": [], "descent": []}
+        identities = self.table_track_ids = track_ids(self.tracks)
         for index, track in enumerate(self.tracks, 1):
             metrics = track.metrics
             if not metrics or track.metrics_dirty:
                 # Editing is disabled while cache misses are being processed;
                 # keep programmatic callers safe rather than showing stale data.
                 return self.recalculate(reload_table=reload_table)
-            included = not track.hidden
-            if included:
-                cumulative += metrics["length_km"]
-            if included and metrics["length_km"] > 0:
-                values["length"].append(metrics["length_km"])
-            if included and metrics["duration"] is not None and metrics["duration"].total_seconds() > 0:
-                values["duration"].append(metrics["duration"])
-            if included and metrics["speed_kmh"] is not None:
-                values["speed"].append(metrics["speed_kmh"])
-            if included and metrics["moving_speed_kmh"] is not None:
-                values["moving_speed"].append(metrics["moving_speed_kmh"])
-            if included:
-                values["ascent"].append(metrics["ascent_m"])
-                values["descent"].append(metrics["descent_m"])
             rows.append(
                 {
                     "row": str(index),
@@ -10481,11 +11031,11 @@ class GPXEditorController(NSObject):
                     "track_id": identities[track.nr],
                     "type": TYPE_LABELS[track.track_type],
                     "show": "no" if track.hidden else "yes",
+                    "count": "yes" if getattr(track, "count", True) else "no",
                     "name": track.name,
                     "date": format_datetime_local(metrics["time"]),
                     "length": f"{metrics['length_km']:.1f}",
                     "duration": format_duration(metrics["duration"]),
-                    "sum": f"{cumulative:.1f}",
                     "distance": "N/A" if metrics["distance_km"] is None else f"{metrics['distance_km']:.1f}",
                     "speed": "N/A" if metrics["speed_kmh"] is None else f"{metrics['speed_kmh']:.1f}",
                     "moving_speed": "N/A" if metrics["moving_speed_kmh"] is None else f"{metrics['moving_speed_kmh']:.1f}",
@@ -10496,24 +11046,18 @@ class GPXEditorController(NSObject):
                 }
             )
         if self.tracks:
-            visible_count = visible_track_count(self.tracks)
+            distances, summary = visibility_totals((track_contributes(track), track.metrics) for track in self.tracks)
+            for row, distance in zip(rows, distances):
+                row["sum"] = distance
             rows.append(
                 {
-                    "row": str(visible_count),
                     "nr": "",
                     "show": "",
                     "name": "Average / Total",
                     "date": "",
-                    "length": self.average_text(values["length"]),
-                    "duration": format_total_duration(sum(values["duration"], timedelta())) if values["duration"] else "N/A",
-                    "sum": f"{cumulative:.1f}",
                     "distance": "",
-                    "speed": self.average_text(values["speed"]),
-                    "moving_speed": self.average_text(values["moving_speed"]),
-                    "ascent": self.average_text(values["ascent"]),
-                    "descent": self.average_text(values["descent"]),
-                    "npoints": str(sum(track.metrics.get("npoints", 0) for track in self.tracks if not track.hidden)),
                     "_summary": True,
+                    **summary,
                 }
             )
         self.table_rows = rows
@@ -10539,7 +11083,7 @@ class GPXEditorController(NSObject):
                 width = min(width, 35 * data_char_width + 10.0)
             elif identifier == "date":
                 width = max(width, 16 * data_char_width + 10.0)
-            elif identifier == "show":
+            elif identifier in {"show", "count"}:
                 width = 50.0
             elif identifier in {"length", "duration", "sum", "distance", "speed", "moving_speed", "ascent", "descent", "npoints"}:
                 width = min(max(width, 42.0), float(default_width))
@@ -10547,9 +11091,6 @@ class GPXEditorController(NSObject):
             if column is not None:
                 column.setWidth_(width)
                 column.setMinWidth_(min(width, 55))
-
-    def average_text(self, values: list[float]) -> str:
-        return "N/A" if not values else f"{sum(values) / len(values):.1f}"
 
     def filtered_track_times(self, points: list[PointInfo]) -> list[tuple[int, datetime]]:
         timed_points = [(index, point.time) for index, point in enumerate(points) if point.time is not None]
@@ -10776,7 +11317,7 @@ class GPXEditorController(NSObject):
         return (
             self.track_mutations_enabled
             and row < len(self.tracks)
-            and column in {"show", "name", "date", "stage"}
+            and column in {"show", "count", "name", "date", "stage"}
         )
 
     def ensure_track_mutations_available(self) -> bool:
@@ -10848,7 +11389,11 @@ class GPXEditorController(NSObject):
         if row < 0 or row >= len(self.tracks):
             return
         track = self.tracks[row]
-        if column == "show":
+        if column == "count":
+            text = value.strip().casefold()
+            if text in {"", "toggle", "yes", "y", "true", "1", "no", "n", "false", "0"}:
+                self.change_track_counts([track], not track.count if text in {"", "toggle"} else text in {"yes", "y", "true", "1"})
+        elif column == "show":
             text = value.strip().casefold()
             if text in {"", "toggle"}:
                 hidden = not track.hidden
@@ -10857,7 +11402,6 @@ class GPXEditorController(NSObject):
             elif text in {"no", "n", "false", "0", "hide", "hidden"}:
                 hidden = True
             else:
-                self.recalculate()
                 self.set_status("Use yes or no for the Show column.")
                 return
             if hidden == track.hidden:
@@ -10868,7 +11412,7 @@ class GPXEditorController(NSObject):
             track.set_hidden(hidden)
             self.mark_visibility_changed(
                 {track.nr},
-                f"{track.display_label} is now {'hidden' if hidden else 'shown'} for statistics, overview, and PDF export.",
+                f"{track.display_label} is now {'hidden' if hidden else 'shown'}.",
             )
         elif column == "stage":
             try:
@@ -10876,13 +11420,13 @@ class GPXEditorController(NSObject):
                 if number is not None and number < 1:
                     raise ValueError()
             except ValueError:
-                self.set_status("Stage must be a positive whole number, or blank for no assigned stage.")
+                self.set_status("Stage Number must be a positive whole number, or blank for no assigned stage.")
                 self._rebuild_table_rows_from_cached_metrics()
                 return
             if number != track.stage_number:
                 self.push_metadata_undo([track])
                 track.set_stage_number(number)
-                self.metadata_changed("Stage number changed.")
+                self.metadata_changed("Stage Number changed.")
         elif column == "name":
             old = track.name
             new = value.strip()
@@ -11752,6 +12296,10 @@ class GPXEditorController(NSObject):
         converted_routes = 0
         converted_waypoint_tracks = 0
         reassigned_order_numbers = 0
+        migrated_count = 0
+        defaults = NSUserDefaults.standardUserDefaults()
+        notified = set(defaults.arrayForKey_(TRACK_FLAG_MIGRATION_NOTICE_KEY) or ())
+        migrated_documents = set()
         used_numbers = {track.track_number for track in self.tracks if track.track_number is not None}
         next_available_number = max(used_numbers, default=0) + 1
         used_ids = {track.nr for track in self.tracks}
@@ -11765,6 +12313,7 @@ class GPXEditorController(NSObject):
                 show_alert("Could not read GPX file.", f"{path}\n\n{message}")
         for prepared in prepared_sources:
             path = Path(prepared["path"])
+            document_key = str(path.resolve())
             document = prepared["document"]
             ids, next_id = allocate_track_ids(document.tracks,
                 max(self.next_nr, getattr(document, "next_internal_id", 1)) if adopt_document_ids else self.next_nr,
@@ -11809,6 +12358,12 @@ class GPXEditorController(NSObject):
                         reassigned_order_numbers += 1
                 if assigned_number is not None:
                     used_numbers.add(assigned_number)
+                node = editor_extension(trk)
+                if node is None or node.get("count") is None:
+                    self.track_flags_need_save = True
+                    if document_key not in notified and not track_flags(trk)[1]:
+                        migrated_count += 1
+                        migrated_documents.add(document_key)
                 record = TrackRecord(
                     ids[source_index],
                     trk,
@@ -11832,6 +12387,9 @@ class GPXEditorController(NSObject):
                 self.tracks.append(record)
                 added_records.append(record)
         ignored_parts = []
+        if migrated_count:
+            ignored_parts.append(f"{migrated_count} previously hidden track(s) are now shown but do not count")
+        self.pending_track_flag_notice = (migrated_count, migrated_documents)
         if removed_invalid_coordinates:
             ignored_parts.append(f"{removed_invalid_coordinates} point(s) with invalid coordinates")
         if removed_invalid_timestamps:
@@ -11852,7 +12410,7 @@ class GPXEditorController(NSObject):
             ignored_parts.append(f"reused cached metrics for {metrics_cache_hits} track(s)")
         if reassigned_order_numbers:
             ignored_parts.append(
-                f"reassigned {reassigned_order_numbers} duplicate or invalid track number(s)"
+                f"reassigned {reassigned_order_numbers} duplicate or invalid Sort Order value(s)"
             )
         ignored_suffix = f" Import details: {', '.join(ignored_parts)}." if ignored_parts else ""
         return added_records, ignored_suffix
@@ -12121,7 +12679,9 @@ class GPXEditorController(NSObject):
             if len(untimed) == 1:
                 self.offerRouteTimingForPaths_((untimed[0].nr, pending_media))
         self.notify_initial_load_complete()
-        if not self.pdf_only_loading:
+        self.finish_track_flag_notice()
+        if not self.pdf_only_loading and not (workspace is not None
+                and getattr(workspace, "defer_startup_timing_offer", lambda: False)()):
             self.offer_track_time_entry()
         if self.pending_pdf_export_after_load:
             self.pending_pdf_export_after_load = False
@@ -12203,6 +12763,20 @@ class GPXEditorController(NSObject):
         self.dirty = bool(mark_dirty)
         action = "Added" if mark_dirty else "Loaded"
         self.set_status(f"{action} {len(records)} track(s) from {len(paths)} GPX file(s).{ignored_suffix}")
+        self.finish_track_flag_notice()
+
+    @objc.python_method
+    def finish_track_flag_notice(self):
+        count, documents = getattr(self, "pending_track_flag_notice", (0, ()))
+        self.pending_track_flag_notice = (0, ())
+        if not count:
+            return
+        workspace = getattr(self, "adventure_workspace_delegate", None)
+        if workspace is not None and hasattr(workspace, "show_track_flag_migration_notice"):
+            workspace.show_track_flag_migration_notice(count)
+        defaults = NSUserDefaults.standardUserDefaults()
+        notified = set(defaults.arrayForKey_(TRACK_FLAG_MIGRATION_NOTICE_KEY) or ())
+        defaults.setObject_forKey_(sorted(notified.union(documents)), TRACK_FLAG_MIGRATION_NOTICE_KEY)
 
     def confirm_save_before_view_file(self) -> bool:
         if not self.dirty:
@@ -12441,14 +13015,31 @@ class GPXEditorController(NSObject):
 
     @objc.IBAction
     def exportPdf_(self, _sender):
-        self.open_pdf_summary_window()
+        workspace = getattr(self, "adventure_workspace_delegate", None)
+        if workspace is not None:
+            workspace.exportPDFSummary_(None)
+            return
+        from cocoa_adventure_export import show_adventure_export
+
+        def settings(section):
+            if section == "Map Service":
+                self.show_pdf_map_settings()
+            else:
+                self.pdfTypeSettings_(None)
+
+        host = getattr(self, "adventure_export_host", None)
+        if host is not None:
+            host.exportPdfSummary_(None)
+        else:
+            show_adventure_export(self, self.default_pdf_directory(), self.project_name or PROGRAM_TITLE,
+                                  editor=self, parameters=self.project_parameters, settings=settings)
 
     def default_pdf_path(self) -> Path:
         return self.default_pdf_directory() / f"{self.default_pdf_basename()}.pdf"
 
     def default_pdf_directory(self) -> Path:
-        if self.last_pdf_path is not None:
-            return self.last_pdf_path.parent
+        if self.last_report_path is not None:
+            return self.last_report_path.parent
         if self.last_save_path is not None:
             return self.last_save_path.parent
         if self.last_load_dir is not None:
@@ -12456,8 +13047,8 @@ class GPXEditorController(NSObject):
         return Path.cwd()
 
     def default_pdf_basename(self) -> str:
-        if self.last_pdf_path is not None:
-            return self.last_pdf_path.stem
+        if self.last_report_path is not None:
+            return self.last_report_path.stem
         if self.last_save_path is not None:
             return self.last_save_path.stem
         name = self.project_name.strip() if self.project_name else "tracks"
@@ -12489,7 +13080,7 @@ class GPXEditorController(NSObject):
             NSMakeRect(180, 180, 820, 650), style, NSBackingStoreBuffered, False
         )
         window.setReleasedWhenClosed_(False)
-        window.setTitle_("PDF Summary")
+        window.setTitle_("Export")
         window.setContentMinSize_(NSMakeSize(800, 620))
         root = window.contentView()
         self.pdf_summary_positions = []
@@ -12510,46 +13101,61 @@ class GPXEditorController(NSObject):
             apply_liquid_glass_button_style(view)
             return place(view, x, top, width, BUTTON_HEIGHT)
 
-        label("PDF Summary", 20, 16, 250, 17, True)
+        label("Export", 20, 16, 250, 17, True)
         gear = button("Settings", "pdfTypeSettings:", 756, 16, 40)
         self.pdf_summary_settings_button = gear
-        self.configure_symbol_button(gear, "gearshape", "PDF Export Settings", "NSActionTemplate", "Settings")
+        self.configure_symbol_button(gear, "gearshape", "Report Settings", "NSActionTemplate", "Settings")
         hint = label(
-            "Create a printable summary of your tracks, with distances, durations, elevation statistics, "
-            "and optional overview maps, individual track maps, and elevation profiles.",
+            "Export a track summary with optional maps and elevation profiles. Choose PDF for a fixed layout "
+            "or Word to edit headings and tables and move or resize the map and profile images.",
             20, 48, 780, height=42, flexible=True,
         )
         hint.cell().setWraps_(True)
         hint.cell().setScrollable_(False)
         label("Tracks", 20, 102, 65)
         self.pdf_summary_scope_menu = place(NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 0, 150, 24), False), 90, 102, 150)
-        self.pdf_summary_scope_menu.addItemsWithTitles_(["Visible", "All", "Selected"])
+        self.pdf_summary_scope_menu.addItemsWithTitles_(["All Shown", "Selected Tracks"])
         self.pdf_summary_scope_menu.setTarget_(self)
         self.pdf_summary_scope_menu.setAction_("pdfSummaryOptionsChanged:")
         self.pdf_summary_scope_menu.setToolTip_(
-            "Choose tracks for the entire PDF. Hidden tracks are gray and excluded from totals and averages."
+            "Hidden tracks are always omitted. Shown tracks with Count off do not affect totals and averages."
         )
         button("Select Tracks…", "selectPdfSummaryTracks:", 255, 102, 142)
-        label("PDF file", 20, 140, 65)
+        label("Output format", 443, 102, 96)
+        self.pdf_summary_format_menu = place(
+            NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 0, 220, 24), False), 542, 102, 220,
+        )
+        self.pdf_summary_format_menu.addItemsWithTitles_([title for _extension, title in REPORT_FORMATS])
+        self.pdf_summary_format_menu.setTarget_(self)
+        self.pdf_summary_format_menu.setAction_("reportFormatChanged:")
+        label("Output file", 20, 140, 69)
         self.pdf_summary_path_field = place(NSTextField.alloc().initWithFrame_(NSMakeRect(0, 0, 500, FIELD_HEIGHT)), 90, 140, 608, FIELD_HEIGHT, True)
         self.pdf_summary_path_field.setStringValue_(str(self.default_pdf_path()))
-        self.pdf_summary_path_field.setToolTip_("Destination for the printable track summary.")
+        self.pdf_summary_path_field.setToolTip_("Destination for the exported track summary.")
         self.pdf_summary_browse_button = button("Browse…", "choosePdfSummaryOutput:", 710, 140, 90)
         label("Columns", 20, 185, 140, 13, True)
         self.pdf_summary_checkboxes = {}
-        report_columns = [column for column in self.columns if column[0] not in {"nr", "stage", "type"}]
-        for index, (identifier, title, _width, _editable) in enumerate(report_columns):
+        column_titles = {"speed": "Avg Speed", "moving_speed": "Moving Avg"}
+        report_columns = [column for column in PDF_COLUMNS if column[0] != "nr"]
+        column_top, column_stride, checkbox_height = 214, 26, 24
+        for index, (identifier, title, unit) in enumerate(report_columns):
             checkbox = NSButton.alloc().initWithFrame_(NSMakeRect(0, 0, 330, 24))
             checkbox.setButtonType_(NSButtonTypeSwitch)
-            checkbox.setTitle_("Track" if identifier == "track_id" else title.replace("\n", " ").strip())
+            title = column_titles.get(identifier, title)
+            checkbox.setTitle_(f"{title} [{unit}]" if unit else title)
             checkbox.setState_(NSControlStateValueOn if identifier in DEFAULT_PDF_COLUMNS else NSControlStateValueOff)
-            place(checkbox, 20 + (index % 2) * 365, 214 + (index // 2) * 26, 330)
+            place(checkbox, 20 + (index % 2) * 365, column_top + (index // 2) * column_stride, 330, checkbox_height)
             self.pdf_summary_checkboxes[identifier] = checkbox
-        label("Remove name prefix", 20, 409, 155)
-        self.pdf_summary_name_prefix = place(NSTextField.alloc().initWithFrame_(NSMakeRect(0, 0, 480, FIELD_HEIGHT)), 180, 409, 620, FIELD_HEIGHT, True)
+        column_rows = (len(report_columns) + 1) // 2
+        prefix_top = column_top + max(0, column_rows - 1) * column_stride + checkbox_height + 12
+        prefix_label = self.make_label("Remove name prefix", 12, False, 0)
+        label_height = float(prefix_label.cell().cellSize().height)
+        place(prefix_label, 20, prefix_top + (FIELD_HEIGHT - label_height) / 2, 155, label_height)
+        self.pdf_summary_name_prefix = place(NSTextField.alloc().initWithFrame_(NSMakeRect(0, 0, 480, FIELD_HEIGHT)), 180, prefix_top, 620, FIELD_HEIGHT, True)
         self.pdf_summary_name_prefix.setStringValue_(self.project_parameters.get("pdf.remove_name_prefix", ""))
-        self.pdf_summary_name_prefix.setToolTip_("Remove this exact text from the start of names in this PDF only. Leading blanks are always removed.")
-        label("Optional map pages", 20, 449, 200, 13, True)
+        self.pdf_summary_name_prefix.setToolTip_("Remove this exact text from the start of names in this report only. Leading blanks are always removed.")
+        maps_top = prefix_top + FIELD_HEIGHT + 14
+        label("Optional map pages", 20, maps_top, 200, 13, True)
         self.pdf_summary_options = {}
         for key, title, x, width, state in (
             ("include_overview", "Overview map", 20, 170, False),
@@ -12561,21 +13167,22 @@ class GPXEditorController(NSObject):
             checkbox.setButtonType_(NSButtonTypeSwitch)
             checkbox.setTitle_(title)
             checkbox.setState_(NSControlStateValueOn if state else NSControlStateValueOff)
-            place(checkbox, x, 478, width)
+            place(checkbox, x, maps_top + 29, width)
             self.pdf_summary_options[key] = checkbox
-        label("Checkpoint details (this PDF only)", 20, 517, 400, 13, True)
+        checkpoints_top = maps_top + 68
+        label("Checkpoint details (this report only)", 20, checkpoints_top, 400, 13, True)
         defaults = pdf_report_parameters(self.project_parameters, SummaryOptions())
         for key, title, x, top, width, tooltip in (
-            ("include_checkpoints", "Include checkpoints", 20, 545, 300,
+            ("include_checkpoints", "Include checkpoints", 20, 28, 300,
              "Include timed checkpoints, breaks and matching map/profile markers on individual track pages."),
-            ("include_checkpoint_places", "Include checkpoint names", 20, 575, 330,
-             "Show available place names from media and the PDF checkpoint sidecar."),
-            ("retrieve_checkpoint_places", "Retrieve missing names", 390, 575, 390,
-             "Look up missing checkpoint names when place-name retrieval is enabled in Settings. Results are stored only in the PDF checkpoint sidecar."),
-            ("include_checkpoint_weather", "Include checkpoint weather", 20, 605, 330,
-             "Show compatible weather already available in media or the PDF checkpoint sidecar."),
-            ("retrieve_checkpoint_weather", "Retrieve missing weather", 390, 605, 390,
-             "Download missing checkpoint weather using the existing Open-Meteo consent and account settings. Results are stored only in the PDF checkpoint sidecar."),
+            ("include_checkpoint_places", "Include checkpoint names", 20, 58, 330,
+             "Show available place names from media and the report checkpoint sidecar."),
+            ("retrieve_checkpoint_places", "Retrieve missing names", 390, 58, 390,
+             "Look up missing checkpoint names when place-name retrieval is enabled in Settings. Results are stored only in the report checkpoint sidecar."),
+            ("include_checkpoint_weather", "Include checkpoint weather", 20, 88, 330,
+             "Show compatible weather already available in media or the report checkpoint sidecar."),
+            ("retrieve_checkpoint_weather", "Retrieve missing weather", 390, 88, 390,
+             "Download missing checkpoint weather using the existing Open-Meteo consent and account settings. Results are stored only in the report checkpoint sidecar."),
         ):
             checkbox = NSButton.alloc().initWithFrame_(NSMakeRect(0, 0, width, 24))
             checkbox.setButtonType_(NSButtonTypeSwitch)
@@ -12585,27 +13192,42 @@ class GPXEditorController(NSObject):
             checkbox.setToolTip_(tooltip)
             checkbox.setTarget_(self)
             checkbox.setAction_("pdfSummaryOptionsChanged:")
-            place(checkbox, x, top, width)
+            place(checkbox, x, checkpoints_top + top, width)
             self.pdf_summary_options[key] = checkbox
-        label("Page", 20, 648, 55)
-        self.pdf_summary_orientation_menu = place(NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 0, 140, 24), False), 80, 648, 140)
+        page_top = checkpoints_top + 131
+        label("Page", 20, page_top, 55)
+        self.pdf_summary_orientation_menu = place(NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 0, 140, 24), False), 80, page_top, 140)
         self.pdf_summary_orientation_menu.addItemsWithTitles_(["Portrait", "Landscape"])
+        label("Report language", 255, page_top, 110)
+        self.pdf_summary_language_menu = place(NSPopUpButton.alloc().initWithFrame_pullsDown_(
+            NSMakeRect(0, 0, 150, 24), False), 370, page_top, 150)
+        self.pdf_summary_language_menu.addItemsWithTitles_([title for _key, title in REPORT_LANGUAGES])
+        self.pdf_summary_language_menu.selectItemAtIndex_(
+            int(self.project_parameters.get("pdf.language") == "de"))
+        self.pdf_summary_language_menu.setTarget_(self)
+        self.pdf_summary_language_menu.setAction_("pdfSummaryOptionsChanged:")
+        self.pdf_summary_language_menu.setToolTip_("Changes the language of this report only.")
         self.pdf_summary_status_label = label("Preparing track data...", 20, 0, 780, 11)
+        self.pdf_summary_progress_bar = NSProgressIndicator.alloc().initWithFrame_(NSMakeRect(0, 0, 100, 12))
+        self.pdf_summary_progress_bar.setStyle_(NSProgressIndicatorStyleBar)
+        self.pdf_summary_progress_bar.setHidden_(True)
+        root.addSubview_(self.pdf_summary_progress_bar)
         self.pdf_summary_export_button = button("Export", "exportPdfSummaryNow:", 0, 0, 82)
         self.pdf_summary_close_button = button("Close", "closePdfSummary:", 0, 0, 74)
         self.pdf_summary_cancel_button = button("Cancel Export", "cancelPdfSummary:", 0, 0, 120)
-        self.pdf_summary_open_button = button("Open PDF", "openPdfSummary:", 20, 0, 100)
-        self.pdf_summary_reveal_button = button("Show in Finder", "revealPdfSummary:", 130, 0, 135)
+        self.pdf_summary_open_button = button("Open Report", "openPdfSummary:", 20, 0, 112)
+        self.pdf_summary_reveal_button = button("Show in Finder", "revealPdfSummary:", 142, 0, 135)
         self.pdf_summary_open_button.setHidden_(True)
         self.pdf_summary_reveal_button.setHidden_(True)
         self.pdf_summary_cancel_button.setHidden_(True)
         self.pdf_summary_window = window
-        self.pdf_summary_scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(0, 90, 820, 560))
+        self.pdf_summary_scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(0, 108, 820, 542))
         self.pdf_summary_scroll.setHasVerticalScroller_(True)
         self.pdf_summary_scroll.setHasHorizontalScroller_(False)
         self.pdf_summary_scroll.setAutohidesScrollers_(True)
         self.pdf_summary_scroll.setDrawsBackground_(False)
-        self.pdf_summary_body = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 800, 700))
+        self.pdf_summary_body_height = page_top + 24 + 28
+        self.pdf_summary_body = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 800, self.pdf_summary_body_height))
         self.pdf_summary_scroll.setDocumentView_(self.pdf_summary_body)
         root.addSubview_(self.pdf_summary_scroll)
         footer = {
@@ -12622,7 +13244,7 @@ class GPXEditorController(NSObject):
         self.update_pdf_checkpoint_controls()
         self.layout_pdf_summary_window()
         clip = self.pdf_summary_scroll.contentView()
-        clip.scrollToPoint_(NSMakePoint(0, max(0, 700 - float(clip.bounds().size.height))))
+        clip.scrollToPoint_(NSMakePoint(0, max(0, self.pdf_summary_body_height - float(clip.bounds().size.height))))
         self.pdf_summary_scroll.reflectScrolledClipView_(clip)
 
     def update_pdf_checkpoint_controls(self):
@@ -12639,9 +13261,10 @@ class GPXEditorController(NSObject):
             return
         bounds = self.pdf_summary_window.contentView().bounds()
         width, height = bounds.size.width, bounds.size.height
-        self.pdf_summary_scroll.setFrame_(NSMakeRect(0, 90, width, max(1, height - 90)))
+        self.pdf_summary_scroll.setFrame_(NSMakeRect(0, 108, width, max(1, height - 108)))
         body_width = width - 20
-        self.pdf_summary_body.setFrame_(NSMakeRect(0, 0, body_width, 700))
+        body_height = self.pdf_summary_body_height
+        self.pdf_summary_body.setFrame_(NSMakeRect(0, 0, body_width, body_height))
         footer = {
             self.pdf_summary_status_label, self.pdf_summary_export_button, self.pdf_summary_close_button,
             self.pdf_summary_cancel_button, self.pdf_summary_open_button, self.pdf_summary_reveal_button,
@@ -12654,17 +13277,18 @@ class GPXEditorController(NSObject):
                 x = body_width - 110
             if view is self.pdf_summary_settings_button:
                 x = body_width - 64
-            view.setFrame_(NSMakeRect(x, 700 - top - view_height, view_width, view_height))
-        self.pdf_summary_status_label.setFrame_(NSMakeRect(20, 57, width - 40, 20))
+            view.setFrame_(NSMakeRect(x, body_height - top - view_height, view_width, view_height))
+        self.pdf_summary_status_label.setFrame_(NSMakeRect(20, 79, width - 40, 20))
+        self.pdf_summary_progress_bar.setFrame_(NSMakeRect(20, 55, width - 40, 14))
         self.pdf_summary_export_button.setFrame_(NSMakeRect(width - 184, 18, 82, BUTTON_HEIGHT))
         self.pdf_summary_close_button.setFrame_(NSMakeRect(width - 94, 18, 74, BUTTON_HEIGHT))
         self.pdf_summary_cancel_button.setFrame_(NSMakeRect(width - 320, 18, 125, BUTTON_HEIGHT))
-        self.pdf_summary_open_button.setFrame_(NSMakeRect(20, 18, 100, BUTTON_HEIGHT))
-        self.pdf_summary_reveal_button.setFrame_(NSMakeRect(130, 18, 135, BUTTON_HEIGHT))
+        self.pdf_summary_open_button.setFrame_(NSMakeRect(20, 18, 112, BUTTON_HEIGHT))
+        self.pdf_summary_reveal_button.setFrame_(NSMakeRect(142, 18, 135, BUTTON_HEIGHT))
 
     @objc.IBAction
     def selectPdfSummaryTracks_(self, _sender):
-        self.pdf_summary_scope_menu.selectItemAtIndex_(2)
+        self.pdf_summary_scope_menu.selectItemAtIndex_(1)
         self.pdf_only_loading = False
         self.pdf_summary_result_message = ""
         self.show()
@@ -12675,26 +13299,48 @@ class GPXEditorController(NSObject):
         self.update_pdf_checkpoint_controls()
         self.pollPdfSummary_(None)
 
+    def report_output_format(self):
+        return REPORT_FORMATS[self.pdf_summary_format_menu.indexOfSelectedItem()][0]
+
+    @objc.IBAction
+    def reportFormatChanged_(self, _sender):
+        value = str(self.pdf_summary_path_field.stringValue()).strip()
+        if value:
+            path = report_output_path(value, self.report_output_format())
+            self.pdf_summary_path_field.setStringValue_(str(path))
+        self.pdfSummaryOptionsChanged_(None)
+
     @objc.IBAction
     def choosePdfSummaryOutput_(self, _sender):
+        output_format = self.report_output_format()
+        value = str(self.pdf_summary_path_field.stringValue()).strip()
+        current = Path(value).expanduser() if value else self.default_pdf_path()
+        if not current.is_absolute():
+            current = self.default_pdf_directory() / current
+        current = report_output_path(current, output_format)
         panel = NSSavePanel.savePanel()
-        panel.setAllowedFileTypes_(["pdf"])
+        panel.setAllowedFileTypes_([output_format])
         panel.setCanCreateDirectories_(True)
-        panel.setDirectoryURL_(NSURL.fileURLWithPath_(str(self.default_pdf_directory())))
-        panel.setNameFieldStringValue_(Path(str(self.pdf_summary_path_field.stringValue())).name or f"{self.default_pdf_basename()}.pdf")
-        if panel.runModal() and panel.URL() is not None:
+        panel.setDirectoryURL_(NSURL.fileURLWithPath_(str(current.parent)))
+        panel.setNameFieldStringValue_(current.name)
+        if file_panel_ok(panel.runModal()) and panel.URL() is not None:
             self.pdf_summary_path_field.setStringValue_(str(Path(str(panel.URL().path())).resolve()))
 
     def pdf_report_options(self):
+        language_menu = getattr(self, "pdf_summary_language_menu", None)
+        language = ("de" if language_menu.indexOfSelectedItem() == 1 else "en") if language_menu is not None \
+            else getattr(self, "project_parameters", {}).get("pdf.language", "en")
         return SummaryOptions(
             columns=tuple(key for key, checkbox in self.pdf_summary_checkboxes.items() if checkbox.state() == NSControlStateValueOn),
-            scope=("visible", "all", "selected")[self.pdf_summary_scope_menu.indexOfSelectedItem()],
+            scope=("visible", "selected")[self.pdf_summary_scope_menu.indexOfSelectedItem()],
             orientation="landscape" if self.pdf_summary_orientation_menu.indexOfSelectedItem() == 1 else "portrait",
             include_overview=self.pdf_summary_options["include_overview"].state() == NSControlStateValueOn,
             include_track_maps=self.pdf_summary_options["include_track_maps"].state() == NSControlStateValueOn,
             elevation_profile=self.pdf_summary_options["elevation_profile"].state() == NSControlStateValueOn,
             rotate_maps=self.pdf_summary_options["rotate_maps"].state() == NSControlStateValueOn,
             name_prefix=str(self.pdf_summary_name_prefix.stringValue()),
+            output_format=self.report_output_format(),
+            language=language,
             **{key: self.pdf_summary_options[key].state() == NSControlStateValueOn
                for key, _parameter in PDF_CHECKPOINT_OPTIONS},
         )
@@ -12709,7 +13355,7 @@ class GPXEditorController(NSObject):
         self.sync_pdf_project_settings()
         options = self.pdf_report_options()
         if not options.columns:
-            show_alert("No columns selected.", "Select at least one column for the PDF summary.")
+            show_alert("No columns selected.", "Select at least one column for the report.")
             return
         tracks = self.pdf_report_tracks(options)
         if not tracks:
@@ -12717,14 +13363,21 @@ class GPXEditorController(NSObject):
             return
         value = str(self.pdf_summary_path_field.stringValue()).strip()
         if not value:
-            show_alert("No PDF file selected.", "Choose a PDF filename before exporting.")
+            show_alert("No output file selected.", "Choose a report filename before exporting.")
             return
         path = Path(value).expanduser()
         if not path.is_absolute():
             path = self.default_pdf_directory() / path
-        path = path.with_suffix(".pdf").resolve()
-        if path.exists() and not confirm("Replace existing PDF?", str(path)):
+        path = report_output_path(path, options.output_format).resolve()
+        if path.exists() and not confirm("Replace existing report?", str(path)):
             return
+        if options.output_format == "docx":
+            from gpx_word_summary import require_word_export
+            try:
+                require_word_export()
+            except RuntimeError as exc:
+                show_alert("Word export is unavailable.", str(exc))
+                return
         workspace = getattr(self, "adventure_workspace_delegate", None)
         report_parameters = pdf_report_parameters(self.project_parameters, options)
         if (workspace is not None and getattr(workspace, "weather_consent", "disabled") == "unasked"
@@ -12732,7 +13385,7 @@ class GPXEditorController(NSObject):
                 and report_parameters["pdf.checkpoints"]
                 and report_parameters["pdf.checkpoint_weather"]
                 and report_parameters["pdf.retrieve_checkpoint_weather"]):
-            workspace._request_initial_weather_choice(purpose="PDF checkpoints")
+            workspace._request_initial_weather_choice(purpose="report checkpoints")
             self.sync_pdf_project_settings()
         map_count = int(options.include_overview) + (len(tracks) if options.include_track_maps else 0)
         try:
@@ -12746,28 +13399,34 @@ class GPXEditorController(NSObject):
             renderer = PDFMapRenderer(self, tracks, options, cancel, self._pdf_worker_progress,
                 checkpoint_sidecar_path=path.with_name(path.stem + "-checkpoints.json")) if map_count else None
         except Exception as exc:
-            show_alert("Could not prepare PDF summary.", str(exc))
+            show_alert("Could not prepare the report.", str(exc))
             return
         self.start_pdf_summary_export(path, snapshot, renderer, cancel)
 
     def start_pdf_summary_export(self, path, snapshot, renderer, cancel):
         self.pdf_summary_export_request = (path, snapshot, renderer, cancel)
         self.pdf_summary_cancel = cancel
-        self.pdf_summary_progress = "Preparing PDF summary..."
+        self.pdf_summary_progress = ReportProgress()
+        if renderer is not None:
+            renderer.progress = self.pdf_summary_progress
         self.pdf_summary_result_message = ""
         self.pdf_summary_export_button.setEnabled_(False)
         self.pdf_summary_cancel_button.setHidden_(False)
         self.pdf_summary_open_button.setHidden_(True)
         self.pdf_summary_reveal_button.setHidden_(True)
+        self.pdf_summary_format_menu.setEnabled_(False)
+        self.pdf_summary_browse_button.setEnabled_(False)
+        self.pdf_summary_path_field.setEnabled_(False)
         self.pdf_summary_future = PDF_EXPORT_EXECUTOR.submit(
-            export_prepared_summary_pdf, path, snapshot, renderer, cancel, self._pdf_worker_progress,
+            export_prepared_summary, path, snapshot, renderer, cancel, self.pdf_summary_progress,
+            output_format=snapshot.options.output_format,
         )
 
     def confirm_pdf_osm_downloads(self):
         alert = NSAlert.alloc().init()
-        alert.setMessageText_("Some PDF map tiles are not cached.")
+        alert.setMessageText_("Some report map tiles are not cached.")
         alert.setInformativeText_(
-            "Existing maps and cached tiles were tried first. Completing this multi-map PDF "
+            "Existing maps and cached tiles were tried first. Completing this multi-map report "
             "would download additional tiles from the public OpenStreetMap server.\n\n"
             "This could violate its tile usage policy, which prohibits bulk downloading, "
             "and could cause access to be blocked. Choosing to proceed is at your own "
@@ -12793,11 +13452,11 @@ class GPXEditorController(NSObject):
     def pdfTypeSettings_(self, _sender):
         workspace = getattr(self, "adventure_workspace_delegate", None)
         if workspace is not None:
-            workspace.open_shared_settings("PDF Export")
+            workspace.open_shared_settings(DIARY_EXPORT_SECTION)
         else:
             self.showSettings_(None)
             self.settings_controller._capture_controls()
-            self.settings_controller.current_section = "PDF Export"
+            self.settings_controller.current_section = DIARY_EXPORT_SECTION
             self.settings_controller.show()
 
     @objc.python_method
@@ -12809,12 +13468,36 @@ class GPXEditorController(NSObject):
         if self.pdf_summary_window is None:
             return
         future = self.pdf_summary_future
+        bar = getattr(self, "pdf_summary_progress_bar", None)
+        progress = self.pdf_summary_progress if future is not None else None
         if future is not None:
             self.pdf_summary_export_button.setEnabled_(False)
             self.pdf_summary_cancel_button.setHidden_(False)
-            self.pdf_summary_status_label.setStringValue_(self.pdf_summary_progress)
+            if isinstance(progress, ReportProgress):
+                state = progress.snapshot()
+                cancelling = self.pdf_summary_cancel is not None and self.pdf_summary_cancel.is_set()
+                self.pdf_summary_status_label.setStringValue_(
+                    "Cancelling after the current rendering step..." if cancelling else state.label)
+                if bar is not None:
+                    was_hidden = bar.isHidden()
+                    bar.setHidden_(False)
+                    indeterminate = state.current is None
+                    if was_hidden or bar.isIndeterminate() != indeterminate:
+                        bar.setIndeterminate_(indeterminate)
+                        if indeterminate:
+                            bar.startAnimation_(None)
+                        else:
+                            bar.stopAnimation_(None)
+                    if not indeterminate:
+                        bar.setMaxValue_(state.total)
+                        bar.setDoubleValue_(state.current)
+            else:
+                self.pdf_summary_status_label.setStringValue_(progress)
             if not future.done():
                 return
+            if bar is not None:
+                bar.stopAnimation_(None)
+                bar.setHidden_(True)
             self.pdf_summary_future = None
             self.pdf_summary_cancel = None
             request = self.pdf_summary_export_request
@@ -12823,10 +13506,10 @@ class GPXEditorController(NSObject):
             try:
                 path = future.result()
             except PDFExportCancelled:
-                self.pdf_summary_result_message = "Export cancelled. The previous PDF was kept."
+                self.pdf_summary_result_message = "Export cancelled. No output file was replaced."
             except TileCacheMissError:
                 if request is None or request[3].is_set():
-                    self.pdf_summary_result_message = "Export cancelled. The previous PDF was kept."
+                    self.pdf_summary_result_message = "Export cancelled. No output file was replaced."
                 else:
                     response = self.confirm_pdf_osm_downloads()
                     if response == 1001:
@@ -12840,18 +13523,27 @@ class GPXEditorController(NSObject):
                         self.pdf_summary_result_message = "Choose a map provider, apply Settings, then Export again."
                         self.show_pdf_map_settings()
                     else:
-                        self.pdf_summary_result_message = "Export cancelled. The previous PDF was kept."
+                        self.pdf_summary_result_message = "Export cancelled. No output file was replaced."
             except Exception as exc:
-                self.pdf_summary_result_message = "PDF export failed."
-                show_alert("PDF summary export failed.", str(exc))
+                self.pdf_summary_result_message = "Report export failed."
+                show_alert("Report export failed.", str(exc))
             else:
-                self.last_pdf_path = path
+                self.last_report_path = path
+                if bar is not None:
+                    bar.setHidden_(False)
+                    bar.setIndeterminate_(False)
+                    total = progress.snapshot().total if isinstance(progress, ReportProgress) else 1
+                    bar.setMaxValue_(total)
+                    bar.setDoubleValue_(total)
                 self.pdf_summary_path_field.setStringValue_(str(path))
                 self.pdf_summary_result_message = f"Saved {path.name}."
                 self.pdf_summary_open_button.setHidden_(False)
                 self.pdf_summary_reveal_button.setHidden_(False)
                 NSWorkspace.sharedWorkspace().openURL_(NSURL.fileURLWithPath_(str(path)))
             self.pdf_summary_export_button.setEnabled_(True)
+            self.pdf_summary_format_menu.setEnabled_(True)
+            self.pdf_summary_browse_button.setEnabled_(True)
+            self.pdf_summary_path_field.setEnabled_(True)
             self.pdf_summary_status_label.setStringValue_(self.pdf_summary_result_message)
             return
         loading = self.track_load_timer is not None or self.processing_future is not None
@@ -12859,7 +13551,7 @@ class GPXEditorController(NSObject):
         self.pdf_summary_export_button.setEnabled_(ready)
         if not ready:
             message = str(self.status_label.stringValue()) if loading else "No GPX tracks are available."
-            self.pdf_summary_status_label.setStringValue_(f"Preparing PDF summary: {message}")
+            self.pdf_summary_status_label.setStringValue_(f"Preparing report: {message}")
         else:
             options = self.pdf_report_options()
             count = len(self.pdf_report_tracks(options))
@@ -12869,22 +13561,25 @@ class GPXEditorController(NSObject):
     def cancelPdfSummary_(self, _sender):
         if self.pdf_summary_cancel is not None:
             self.pdf_summary_cancel.set()
-            self.pdf_summary_progress = "Cancelling after the current rendering step..."
 
     @objc.IBAction
     def openPdfSummary_(self, _sender):
-        if self.last_pdf_path is not None and self.last_pdf_path.is_file():
-            NSWorkspace.sharedWorkspace().openURL_(NSURL.fileURLWithPath_(str(self.last_pdf_path)))
+        if self.last_report_path is not None and self.last_report_path.is_file():
+            NSWorkspace.sharedWorkspace().openURL_(NSURL.fileURLWithPath_(str(self.last_report_path)))
 
     @objc.IBAction
     def revealPdfSummary_(self, _sender):
-        if self.last_pdf_path is not None and self.last_pdf_path.is_file():
-            NSWorkspace.sharedWorkspace().activateFileViewerSelectingURLs_([NSURL.fileURLWithPath_(str(self.last_pdf_path))])
+        if self.last_report_path is not None and self.last_report_path.is_file():
+            NSWorkspace.sharedWorkspace().activateFileViewerSelectingURLs_([NSURL.fileURLWithPath_(str(self.last_report_path))])
 
     @objc.IBAction
     def closePdfSummary_(self, _sender):
         if self.pdf_summary_window is not None:
             self.cancelPdfSummary_(None)
+            bar = getattr(self, "pdf_summary_progress_bar", None)
+            if bar is not None:
+                bar.stopAnimation_(None)
+                bar.setHidden_(True)
             self.pdf_summary_window.orderOut_(None)
             if self.pdf_summary_poll_timer is not None:
                 self.pdf_summary_poll_timer.invalidate()
@@ -12900,6 +13595,7 @@ class GPXEditorController(NSObject):
             include_track_maps=bool(values.get("include_track_maps", values.get("track_mode", "none") != "none")),
             elevation_profile=bool(values.get("elevation_profile", True)),
             rotate_maps=bool(values.get("rotate_maps")), name_prefix=str(values.get("name_prefix", "")),
+            language=values.get("language", self.project_parameters.get("pdf.language", "en")),
             **{key: values.get(key) for key, _parameter in PDF_CHECKPOINT_OPTIONS},
         )
         tracks = self.pdf_report_tracks(options)
@@ -12919,84 +13615,52 @@ class GPXEditorController(NSObject):
             return None
         timing_start = time.perf_counter()
         import contextily as cx
-        configure_contextily_cache(cx, self.tile_cache_dir)
         import_done = time.perf_counter()
         fig = plt.figure(figsize=page_size, dpi=self.pdf_document_dpi)
         fig.patch.set_facecolor("white")
         page_w, page_h = page_size
-        checkpoints = ()
-        if mode == "track" and callable(getattr(self, "checkpoints_for_track", None)):
-            checkpoints = self.checkpoints_for_track(tracks[0])
-        left_inches = 0.72 if options.get("elevation_profile") else 0.42
-        left = left_inches / page_w
-        right = 0.25 / page_w
-        displayed_title = report_title(fig, title, (1 - left - right) * page_w - (.4 if mode == "track" else 0), 15 if mode == "track" else 13)
-        top_summary_h = 0.78 / page_h
-        recording_time = (tracks[0].metrics.get("time") or tracks[0].metrics.get("start_time")) if mode == "track" else None
-        if mode == "track":
-            top_summary_h = (6 + 18 * (displayed_title.count('\n') + 1)
-                             + (15 if recording_time else 0) + 12) / (72 * page_h)
-        bottom = 0.28 / page_h
-        profile_h = 0.0
-        # Leave room for profile tick labels and its distance-axis title.
-        gap = (0.35 if options.get("elevation_profile") else 0.08) / page_h
-        if options.get("elevation_profile"):
-            profile_h = 0.125
-        available_h = 1.0 - bottom - top_summary_h - (profile_h + gap if profile_h else 0.0) - 0.02
-        map_rect = [left, bottom, 1.0 - left - right, max(0.25, available_h)]
-        if options.get("rotate_maps"):
-            map_rect = [left, bottom, 1.0 - left - right, max(0.25, available_h)]
-        panel = None
-        if mode == "track" and callable(getattr(self, "track_panel", None)):
-            panel = self.track_panel(tracks[0], fig, (1 - left - right) * page_w)
-        if panel is not None and panel.height:
-            # Reserve readable information space; keep at least 42% of the page for the map.
-            title_h = top_summary_h
-            profile_h = .10 if options.get("elevation_profile") else 0
-            gap = .32 / page_h if profile_h else 0
-            panel_h = min(panel.height / (72 * page_h),
-                          1 - title_h - bottom - profile_h - gap - .015 - .42)
-            if panel.rows:
-                minimum = panel.summary_height + panel.header_height + panel.row_heights[0] + (13 if "Weather" in panel.columns else 2)
-                if panel_h * page_h * 72 < minimum:
-                    panel_h = panel.summary_height / (page_h * 72)
-            panel_top = 1 - title_h
-            first_row = draw_panel(fig, [left, panel_top - panel_h, 1 - left - right, panel_h], panel)
-            if first_row < len(panel.rows):
-                self.page_continuation = (panel, first_row)
-            map_rect[3] = max(.42, panel_top - panel_h - bottom - profile_h - gap - .015)
-            top_summary_h = title_h
-        summary = self.pdf_track_summary_text(mode, tracks, title)
-        ax_text = fig.add_axes([left, 1.0 - top_summary_h, 1.0 - left - right, top_summary_h])
-        ax_text.axis("off")
-        title_y = 1 - 6 / (top_summary_h * page_h * 72) if mode == "track" else .92
-        ax_text.text(0.0, title_y, displayed_title, ha="left", va="top", fontsize=15 if mode == "track" else 13,
-                     fontweight="bold", color="#173b5e", wrap=True)
-        if mode == "track":
-            from matplotlib.backends.backend_agg import RendererAgg
-            from matplotlib.font_manager import FontProperties
-            title_lines = displayed_title.splitlines()
-            renderer = RendererAgg(1, 1, 72)
-            text_width = renderer.get_text_width_height_descent(title_lines[-1], FontProperties(size=15, weight="bold"), False)[0]
-            symbol_ax = fig.add_axes([left + (text_width + 6) / (72 * page_w),
-                1 - (24 + 18 * (len(title_lines) - 1)) / (72 * page_h),
-                18 / (72 * page_w), 18 / (72 * page_h)])
-            draw_pdf_symbol(symbol_ax, tracks[0].track_type, color=track_color(tracks[0], self.project_parameters))
-        if recording_time is not None:
-            height_points = top_summary_h * page_h * 72
-            y = title_y - (18 * (displayed_title.count('\n') + 1) + 3) / height_points
-            ax_text.text(0, y, recording_time.astimezone().strftime("%d %B %Y"),
-                         fontsize=9.5, color="#52667a", va="top")
-        if mode == "overview":
-            ax_text.text(0.0, 0.48, summary, ha="left", va="top", fontsize=9.5, color="#38424d", linespacing=1.25)
+        page_points = page_h * 72
+        language = getattr(self, "language", "en")
+        page = options.get("page_layout")
+        if page is None:
+            layout_options = dict(word=options.get("word", False), elevation_profile=options.get("elevation_profile", False))
+            page = (self.overview_page(tracks, fig, **layout_options) if mode == "overview"
+                    else self.track_page(tracks[0], fig, title, **layout_options))
+        checkpoints = page.checkpoints
+        left = PAGE_SIDE / (page_w * 72)
+        width = 1 - 2 * left
+        top = 1 - PAGE_VERTICAL / page_points
+        panel_top = top - page.heading_height / page_points
+        panel_bottom = panel_top - page.panel.height / page_points
+        map_bottom = panel_bottom - (PAGE_GAP + page.map_height) / page_points
+        profile_rect = None
+        if page.profile_height:
+            profile_bottom = PAGE_VERTICAL
+            profile_padding = PROFILE_TRACK_INSETS + page.profile_headroom
+            if mode == "overview":
+                profile_bottom = panel_bottom * page_points - PAGE_GAP - page.profile_height
+                map_bottom -= (page.profile_height + PAGE_GAP) / page_points
+            if not any(marker.timestamp is not None for marker in checkpoints):
+                profile_padding += 10  # Elapsed-time ticks can sit above the frame.
+            profile_rect = [left + PROFILE_LEFT_INSET / (page_w * 72),
+                            (profile_bottom + PROFILE_BOTTOM_INSET) / page_points,
+                            width - (PROFILE_LEFT_INSET + PROFILE_RIGHT_INSET) / (page_w * 72),
+                            (page.profile_height - profile_padding) / page_points]
+        map_rect = [left, map_bottom, width, page.map_height / page_points]
+        if not options.get("word"):
+            for index, line in enumerate(page.heading):
+                fig.text(left, top - index * TITLE_LINE / page_points, line, va="top",
+                         fontsize=TITLE_SIZE, fontweight="bold", color="#173b5e", parse_math=False)
+            if page.panel.height:
+                draw_panel(fig, [left, panel_bottom, width, page.panel.height / page_points], page.panel)
         summary_done = time.perf_counter()
         ax_profile = None
-        if profile_h:
-            profile_rect = [left, bottom + map_rect[3] + gap, 1.0 - left - right, profile_h]
-            ax_profile = fig.add_axes(profile_rect)
-            self.draw_pdf_elevation_profile(ax_profile, tracks, mode)
+        if profile_rect:
+            ax_profile = fig.add_axes(profile_rect, label="report-profile")
+            self.draw_pdf_elevation_profile(ax_profile, tracks, mode, checkpoints=checkpoints,
+                                            headroom=page.profile_headroom)
         profile_done = time.perf_counter()
-        ax = fig.add_axes(map_rect)
+        ax = fig.add_axes(map_rect, label="report-map")
         ax.set_facecolor("black")
         extent = self.fit_extent_to_aspect(self.extent_for_track_records(tracks), (max(map_rect[2] * page_w, 0.1), max(map_rect[3] * page_h, 0.1)))
         ax.set_xlim(extent["min_x"], extent["max_x"])
@@ -13015,47 +13679,47 @@ class GPXEditorController(NSObject):
         reuse = getattr(self, "reuse_pdf_background", None)
         reused = bool(reuse and reuse(ax, mode, tracks, extent, (pixel_width, pixel_height), tile_zoom))
         provider_name = provider_display_name(self.output_map_provider, getattr(self, "geoapify_style", "osm-bright"))
-        missing_tiles = 0
-        if not reused:
-            try:
-                missing_tiles = self.missing_map_tile_count(cx, diagnostics, tile_zoom, provider=self.output_map_provider)
-            except (RuntimeError, TypeError, ValueError):
-                # Cache diagnostics must never prevent the provider request.
-                missing_tiles = diagnostics["count"]
         map_label = "overview" if mode == "overview" else tracks[0].display_label
-        self.set_status(
-            f"PDF export: plotting {map_label} at {pixel_width}x{pixel_height}px, "
-            f"tile zoom {tile_zoom}, tiles {diagnostics['nx']}x{diagnostics['ny']}={diagnostics['count']}."
-        )
+        format_name = getattr(self, "report_format_name", lambda: "PDF")()
+        if not reused:
+            self.set_status(
+                f"{format_name} export: plotting {map_label} at {pixel_width}x{pixel_height}px, "
+                f"tile zoom {tile_zoom}, tiles {diagnostics['nx']}x{diagnostics['ny']}={diagnostics['count']}."
+            )
         missing_basemap_tiles = 0
         try:
-            if reused:
-                self.set_status(f"PDF export: using existing {provider_name} map image for {map_label}.")
-            elif missing_tiles and getattr(self, "map_cache_only", False):
-                self.set_status(f"PDF export: checking cached {provider_name} tiles for {map_label}; downloads require confirmation.")
-            elif missing_tiles:
-                self.set_status(
-                    f"PDF export: connecting to map server for {missing_tiles} missing tile(s) "
-                    f"for {map_label} at zoom {tile_zoom}."
-                )
-            else:
-                self.set_status(f"PDF export: using cached {provider_name} tiles for {map_label} at zoom {tile_zoom}.")
+            if not reused and (getattr(self, "map_cache_only", False) or getattr(self, "map_work_offline", False)):
+                self.set_status(f"{format_name} export: using only existing {provider_name} tiles for {map_label}.")
+            elif not reused:
+                self.set_status(f"{format_name} export: assembling {provider_name} tiles for {map_label} at zoom {tile_zoom}.")
             if not reused:
                 missing_basemap_tiles = self.add_basemap_with_timeout(
                     cx, ax, tile_zoom, provider=self.output_map_provider
                 )
-            if missing_tiles:
-                self.cached_map_tile_urls = None
-        except (TileCacheMissError, TileRequestCancelled, PDFExportCancelled):
+                remember = getattr(self, "remember_pdf_background", None)
+                if remember and not missing_basemap_tiles:
+                    try:
+                        stored = remember(ax, tracks, extent, (pixel_width, pixel_height), tile_zoom)
+                    except (OSError, ValueError) as exc:
+                        if getattr(self, "snapshot_staging", None) is not None:
+                            raise
+                        self.set_status(f"Could not keep map snapshot: {exc}")
+                    else:
+                        if not stored and getattr(self, "snapshot_staging", None) is not None:
+                            raise ValueError("This provider response cannot be saved as a complete snapshot.")
+        except (TileCacheMissError, TileRequestCancelled, TileTransferPaused, PDFExportCancelled):
             fig.clear()
             raise
         except Exception as exc:
             fig.clear()
-            raise RuntimeError(f"PDF map unavailable for {map_label}: {exc}") from exc
+            raise RuntimeError(f"{format_name} map unavailable for {map_label}: {exc}") from exc
         map_done = time.perf_counter()
         if missing_basemap_tiles:
+            if getattr(self, "snapshot_staging", None) is not None:
+                fig.clear()
+                raise ValueError(f"{map_label}: incomplete map; previous snapshots were kept.")
             self.set_status(
-                f"PDF export: {map_label} created with {missing_basemap_tiles} unavailable "
+                f"{format_name} export: {map_label} created with {missing_basemap_tiles} unavailable "
                 f"map tile{'s' if missing_basemap_tiles != 1 else ''} skipped."
             )
         route_mode = str(self.project_parameters.get("trackmaps.gpx_overlay", "line"))
@@ -13083,7 +13747,7 @@ class GPXEditorController(NSObject):
                     continue
                 xs = [point[0] for point in projected]
                 ys = [point[1] for point in projected]
-                ax.plot(xs, ys, color=color, linewidth=width, linestyle="--" if track.hidden else "-", solid_capstyle="round", zorder=3)
+                ax.plot(xs, ys, color=color, linewidth=width, linestyle="--" if not track_contributes(track) else "-", solid_capstyle="round", zorder=3)
                 show_endpoints = endpoint_size > 0 or (
                     self.pdf_overview_show_endpoint_dots() if mode == "overview" else self.pdf_track_show_endpoint_dots()
                 )
@@ -13094,7 +13758,7 @@ class GPXEditorController(NSObject):
             if not checkpoints:
                 self.draw_pdf_start_end_labels(ax, tracks, mode)
         if checkpoints:
-            draw_checkpoint_markers(ax, ax_profile, checkpoints)
+            draw_checkpoint_markers(ax, ax_profile, checkpoints, language=language, profile_labels=page.profile_labels)
         if mode == "overview" and route_mode == "line":
             self.draw_pdf_overview_labels(ax, tracks)
         ax.axis("off")
@@ -13108,7 +13772,7 @@ class GPXEditorController(NSObject):
                 "GPXEditor PDF benchmark: "
                 f"mode={mode} tracks={len(tracks)} title={title!r} "
                 f"tile_zoom={tile_zoom} tiles={diagnostics['nx']}x{diagnostics['ny']}={diagnostics['count']} "
-                f"missing_tiles={missing_tiles} "
+                f"unavailable_tiles={missing_basemap_tiles} "
                 f"import={import_done - timing_start:.3f}s "
                 f"setup={summary_done - import_done:.3f}s "
                 f"profile={profile_done - summary_done:.3f}s "
@@ -13140,7 +13804,10 @@ class GPXEditorController(NSObject):
         ]
         return "\n".join([line1, line2, " | ".join(part for part in line3_parts if part)])
 
-    def draw_pdf_elevation_profile(self, ax, tracks: list[TrackRecord], mode: str):
+    def draw_pdf_elevation_profile(self, ax, tracks: list[TrackRecord], mode: str, *, checkpoints=(), headroom=0):
+        from matplotlib.ticker import FuncFormatter
+
+        language = getattr(self, "language", "en")
         timing_start = time.perf_counter()
         rows = []
         distance = 0.0
@@ -13148,7 +13815,7 @@ class GPXEditorController(NSObject):
             processed = self.processed_track(track)
             track_start = distance
             for index, point in enumerate(processed.points):
-                if point.elevation_m is not None:
+                if point.elevation_m is not None and math.isfinite(point.elevation_m):
                     rows.append((track_start + point.cumulative_distance_km, point.elevation_m, track, index, point.time))
             distance += processed.length_km
         if len(rows) < 2:
@@ -13157,30 +13824,27 @@ class GPXEditorController(NSObject):
         rows_done = time.perf_counter()
         xs = [row[0] for row in rows]
         ys = [row[1] for row in rows]
-        y_min = 0
-        y_max = max(
-            500,
-            math.ceil(
-                (max(ys) + max(1.0, max(ys) * self.elevation_headroom_fraction)) / 500.0
-            ) * 500.0,
-        )
+        y_min, y_max = profile_elevation_limits(ys, self.project_parameters)
         for track in tracks:
             track_rows = [row for row in rows if row[2] is track]
             color = track_color(track, self.project_parameters)
             if track_rows:
-                ax.plot([row[0] for row in track_rows], [row[1] for row in track_rows], color=color, linewidth=1.4, linestyle="--" if track.hidden else "-")
-        ax.set_xlim(min(xs), max(xs))
+                ax.plot([row[0] for row in track_rows], [row[1] for row in track_rows], color=color, linewidth=1.4, linestyle="--" if not track_contributes(track) else "-")
+        ax.set_xlim(*profile_distance_limits(xs))
         ax.set_ylim(y_min, y_max)
-        ax.set_xlabel("Distance [km]", fontsize=7)
-        ax.set_ylabel("Height [m]" if y_max < 3000 else "Height [km]", fontsize=7, labelpad=2)
+        ax.set_xlabel(report_text(language, "Distance") + " [km]", fontsize=8, labelpad=2)
+        height_unit = "m" if y_max < 3000 else "km"
+        ax.set_ylabel(f"{report_text(language, 'Height')} [{height_unit}]", fontsize=8, labelpad=2)
+        ax.xaxis.set_major_formatter(FuncFormatter(lambda value, _: report_decimal(language, f"{value:g}")))
+        ax.yaxis.set_major_formatter(FuncFormatter(
+            lambda value, _: report_decimal(language, f"{value if height_unit == 'm' else value / 1000:g}")))
         ax.tick_params(labelsize=6, length=2)
         ax.grid(axis="y", linestyle="--", alpha=0.35)
+        frame_top = draw_profile_frame(ax, headroom)
         base_done = time.perf_counter()
-        checkpoint_reader = getattr(self, "checkpoints_for_track", None)
-        has_clock_markers = mode == "track" and callable(checkpoint_reader) and any(
-            marker.timestamp is not None for marker in checkpoint_reader(tracks[0]))
+        has_clock_markers = mode == "track" and any(marker.timestamp is not None for marker in checkpoints)
         if not has_clock_markers:
-            self.draw_pdf_profile_time_ticks(ax, rows)
+            self.draw_pdf_profile_time_ticks(ax, rows, position=frame_top)
         ticks_done = time.perf_counter()
         self.draw_pdf_profile_scale_bar(ax, y_min, y_max)
         scale_done = time.perf_counter()
@@ -13197,7 +13861,7 @@ class GPXEditorController(NSObject):
                 flush=True,
             )
 
-    def draw_pdf_profile_time_ticks(self, ax, rows):
+    def draw_pdf_profile_time_ticks(self, ax, rows, *, position=1):
         timed = [row for row in rows if row[4] is not None]
         if len(timed) < 2:
             return
@@ -13206,7 +13870,8 @@ class GPXEditorController(NSObject):
         total_seconds = (end_time - origin_time).total_seconds()
         if total_seconds <= 0:
             return
-        top = ax.secondary_xaxis("top")
+        top = ax.secondary_xaxis(position)
+        top.spines["top"].set_visible(False)
         step = self.profile_time_tick_step(total_seconds)
         tick_seconds = []
         tick_labels = []
@@ -13275,24 +13940,25 @@ class GPXEditorController(NSObject):
         return days * 24 * 60 * 60
 
     def profile_short_elapsed_label(self, seconds):
+        language = getattr(self, "language", "en")
         seconds = max(0, int(round(seconds)))
         if seconds < 3600:
             return f"{seconds // 60}m"
         if seconds < 24 * 3600:
             hours = seconds / 3600.0
-            return f"{hours:.0f}h" if abs(hours - round(hours)) < 0.01 else f"{hours:.1f}h"
+            return report_decimal(language, f"{hours:.0f}h" if abs(hours - round(hours)) < 0.01 else f"{hours:.1f}h")
         days = seconds / (24 * 3600.0)
-        return f"{days:.0f}d" if abs(days - round(days)) < 0.01 else f"{days:.1f}d"
+        number = f"{days:.0f}" if abs(days - round(days)) < 0.01 else f"{days:.1f}"
+        return report_decimal(language, number) + report_day_suffix(language)
 
     def draw_pdf_profile_scale_bar(self, ax, y_min, y_max):
         from matplotlib.patches import Rectangle
 
-        if y_max - y_min < 250:
+        position = profile_scale_bar_position(ax, y_min, y_max)
+        if position is None:
             return
-        x_min, x_max = ax.get_xlim()
-        x = x_min + (x_max - x_min) * 0.965
-        width = (x_max - x_min) * 0.012
-        y = y_min + (y_max - y_min - 250.0) / 2.0
+        x, y, width = position
+        transform = ax.get_yaxis_transform()
         for index in range(5):
             color = "#8c8c8c" if index % 2 == 0 else "white"
             ax.add_patch(
@@ -13302,6 +13968,8 @@ class GPXEditorController(NSObject):
                     50.0,
                     facecolor=color,
                     edgecolor="none",
+                    transform=transform,
+                    clip_on=False,
                     zorder=5,
                 )
             )
@@ -13313,10 +13981,13 @@ class GPXEditorController(NSObject):
                 facecolor="none",
                 edgecolor="#555555",
                 linewidth=0.6,
+                transform=transform,
+                clip_on=False,
                 zorder=6,
             )
         )
-        ax.text(x, y + 255.0, "250 m", ha="center", va="bottom", fontsize=5.5, color="#555555")
+        ax.annotate("250 m", (x, y + 250), xycoords=transform, xytext=(0, 1), textcoords="offset points",
+                    ha="center", va="bottom", fontsize=5.5, color="#555555", annotation_clip=False)
 
     def draw_pdf_start_end_labels(self, ax, tracks: list[TrackRecord], mode: str):
         if not tracks:
@@ -13325,7 +13996,8 @@ class GPXEditorController(NSObject):
         last_points = self.processed_track(tracks[-1]).points
         if not first_points or not last_points:
             return
-        endpoints = [("Start", first_points[0]), ("End", last_points[-1])]
+        language = getattr(self, "language", "en")
+        endpoints = [(report_text(language, "Start"), first_points[0]), (report_text(language, "End"), last_points[-1])]
         for label, point in endpoints:
             x, y = lonlat_to_web_mercator(point.lon, point.lat)
             edge = "black" if mode == "track" else "blue"
@@ -13339,6 +14011,7 @@ class GPXEditorController(NSObject):
         if mode == "none":
             return
         labels, segments, anchors = [], [], []
+        language = getattr(self, "language", "en")
         size = max(6, min(16, 7.5 * float(self.project_parameters.get("trackmaps.font_factor", 2.2)) / 2.2))
         for track in tracks:
             processed = self.processed_track(track)
@@ -13346,7 +14019,7 @@ class GPXEditorController(NSObject):
                 continue
             name = report_name(track.name, self.project_parameters.get("pdf.remove_name_prefix", ""))
             date = track.metrics.get("time") or processed.start_time
-            details = [date.astimezone().strftime("%d.%m.%Y") if date else "", f"{processed.length_km:.1f} km"]
+            details = [report_date(language, date) if date else "", report_decimal(language, f"{processed.length_km:.1f}") + " km"]
             labels.append(name + "\n" + " · ".join(item for item in details if item))
             anchor = processed.points[len(processed.points) // 2]
             anchors.append(lonlat_to_web_mercator(anchor.lon, anchor.lat))
@@ -13506,6 +14179,7 @@ class GPXEditorController(NSObject):
             return
         self.set_output_path(path)
         self.dirty = False
+        self.track_flags_need_save = False
         # build_root intentionally omits track-level <time>; the cache helper
         # therefore records the first processed point as the displayed time.
         self.schedule_saved_metrics_cache(path, saved_root)
@@ -13518,7 +14192,10 @@ class GPXEditorController(NSObject):
 
     def write_track_json(self, directory: Path, base: str):
         identities = track_ids(self.tracks)
+        cumulative = 0.0
         for row, track in zip(self.table_rows, self.tracks):
+            if track_contributes(track):
+                cumulative += float(track.metrics["length_km"])
             data = {
                 "source_gpx": str(self.last_save_path) if self.last_save_path else None,
                 "nr": track.track_number,
@@ -13526,11 +14203,13 @@ class GPXEditorController(NSObject):
                 "stage": track.stage_number,
                 "track_id": identities[track.nr],
                 "type": TYPE_LABELS[track.track_type],
+                "hidden": track.hidden,
+                "count": track.count,
                 "track_name": track.name,
                 "erstellungsdatum": row["date"],
                 "dauer": row["duration"],
                 "laenge_km": float(row["length"]),
-                "kumulativ_km": float(row["sum"]),
+                "kumulativ_km": round(cumulative, 1),
                 "abstand_km": None if row["distance"] == "N/A" else float(row["distance"]),
                 "avg_speed_kmh": None if row["speed"] == "N/A" else float(row["speed"]),
                 "ascent_m": float(row["ascent"]),
@@ -13776,6 +14455,16 @@ class GPXEditorController(NSObject):
         self._set_selected_tracks_hidden(True)
 
     @objc.IBAction
+    def countSelectedTracks_(self, _sender):
+        if self.ensure_track_mutations_available():
+            self.change_track_counts(self.selected_tracks(), True)
+
+    @objc.IBAction
+    def dontCountSelectedTracks_(self, _sender):
+        if self.ensure_track_mutations_available():
+            self.change_track_counts(self.selected_tracks(), False)
+
+    @objc.IBAction
     def duplicateSelectedTracks_(self, _sender):
         selected_indexes = self.selected_track_row_indexes()
         if not selected_indexes:
@@ -13826,9 +14515,9 @@ class GPXEditorController(NSObject):
                 old, new = originals[identity], by_number[identity]
                 changes = []
                 if mode in {"track", "both"}:
-                    changes.append(f"Track: {label(old.track_number)} → {label(new.track_number)}")
+                    changes.append(f"Sort Order: {label(old.track_number)} → {label(new.track_number)}")
                 if mode in {"stage", "both"}:
-                    changes.append(f"Stage: {label(old.stage_number)} → {label(new.stage_number)}")
+                    changes.append(f"Stage Number: {label(old.stage_number)} → {label(new.stage_number)}")
                 lines.append(f"{old.name}:  {', '.join(changes)}  (Track ID: {ids[identity] or 'Unassigned'})")
             preview = "\n".join(lines)
         except (ValueError, TypeError) as exc:
@@ -13842,11 +14531,18 @@ class GPXEditorController(NSObject):
         self.metadata_changed("Cleared numbers." if action == "clear" else "Renumbered tracks.")
 
     def confirm_numbering_preview(self, preview):
+        return self.confirm_track_metadata_preview(
+            "Apply these numbers?", "Apply Numbers",
+            "Review the visible numbers and resulting Track IDs. Only the chosen scope changes; internal identities and file references stay unchanged.",
+            preview,
+        )
+
+    def confirm_track_metadata_preview(self, title, apply_title, explanation, preview):
         alert = NSAlert.alloc().init()
-        alert.setMessageText_("Apply these numbers?")
-        alert.setInformativeText_("Review the visible numbers and resulting Track IDs. Only the chosen scope changes; internal identities and file references stay unchanged.")
-        alert.addButtonWithTitle_("Apply Numbers")
-        alert.addButtonWithTitle_("Cancel")
+        alert.setMessageText_(title)
+        alert.setInformativeText_(explanation)
+        alert.addButtonWithTitle_(apply_title)
+        alert.addButtonWithTitle_("Cancel").setKeyEquivalent_("\x1b")
         scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(0, 0, 430, 240))
         scroll.setHasVerticalScroller_(True)
         text = NSTextView.alloc().initWithFrame_(NSMakeRect(0, 0, 410, 240))
@@ -13857,6 +14553,77 @@ class GPXEditorController(NSObject):
         alert.setAccessoryView_(scroll)
         return int(alert.runModal()) == 1000
 
+    def can_assign_to_stage(self):
+        return self.track_mutations_enabled and bool(self.selected_tracks())
+
+    def update_stage_assignment_button(self):
+        self.buttons["Assign to Stage…"].setEnabled_(self.can_assign_to_stage())
+
+    def choose_stage_number(self, initial):
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_("Assign to Stage")
+        alert.setInformativeText_(
+            "Give the selected tracks the same Stage Number to group them. myCamino adds letters "
+            "automatically, for example 7a and 7b. The tracks stay separate."
+        )
+        alert.addButtonWithTitle_("Preview")
+        alert.addButtonWithTitle_("Cancel").setKeyEquivalent_("\x1b")
+        field = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 0, 260, 24))
+        field.setPlaceholderString_("Stage Number")
+        field.setStringValue_("" if initial is None else str(initial))
+        alert.setAccessoryView_(field)
+        alert.window().setInitialFirstResponder_(field)
+        while int(alert.runModal()) == 1000:
+            try:
+                value = str(field.stringValue()).strip()
+                number = int(value) if value.isdecimal() else 0
+                if number > 0:
+                    return number
+            except ValueError:
+                pass
+            show_alert("Invalid Stage Number.", "Enter a positive whole number.")
+        return None
+
+    @objc.IBAction
+    def assignToStage_(self, _sender):
+        if not self.ensure_track_mutations_available():
+            return
+        selected = set(self.selected_nrs)
+        first = next((track for track in self.tracks if track.nr in selected), None)
+        if first is None:
+            return
+        stage = self.choose_stage_number(first.stage_number)
+        if stage is None:
+            return
+        tracks = tuple(self.tracks)
+        proposal, before, after = stage_assignment_proposal(tracks, selected, stage)
+        if not proposal.changes:
+            self.set_status("The selected tracks already belong to this stage.")
+            return
+        changed = dict(proposal.changes)
+        lines = []
+        for track in tracks:
+            identity = track.nr
+            if identity not in changed and before[identity] == after[identity]:
+                continue
+            tags = (" [hidden]" if track.hidden else "") + (" [ID only]" if identity not in changed else "")
+            lines.append(f"{before[identity] or 'Unassigned'} → {after[identity]}: {track.name}{tags}")
+        if not self.confirm_track_metadata_preview(
+            f"Assign to Stage {stage}?", "Apply Stage",
+            "Only selected tracks change stage. ID only means the track stays in its current stage, "
+            "but its label changes automatically.", "\n".join(lines),
+        ):
+            return
+        if not self.ensure_track_mutations_available():
+            return
+        if (tuple(self.tracks) != tracks
+                or stage_assignment_proposal(self.tracks, selected, stage) != (proposal, before, after)):
+            self.set_status("Tracks changed during the preview. Open Assign to Stage again.")
+            return
+        self.push_metadata_undo([track for track in tracks if track.nr in changed])
+        apply_numbering_proposal(tracks, proposal)
+        self.metadata_changed(f"Assigned {len(changed)} track(s) to Stage {stage}.")
+
     def track_metadata_options(self, title, numbering=False, selection=False):
         alert = NSAlert.alloc().init()
         alert.setMessageText_(title)
@@ -13866,7 +14633,7 @@ class GPXEditorController(NSObject):
         operation = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 134, 390, 24), False)
         operation.addItemsWithTitles_(["Action: Assign Numbers", "Action: Clear Numbers"])
         choice = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 96, 390, 24), False)
-        choice.addItemsWithTitles_(["Track Numbers", "Stage Numbers", "Both Track and Stage Numbers"] if numbering else list(TYPE_LABELS.values()))
+        choice.addItemsWithTitles_(["Sort Order", "Stage Number", "Both Sort Order and Stage Number"] if numbering else list(TYPE_LABELS.values()))
         if numbering:
             choice.menu().setAutoenablesItems_(False)
         scope = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 64, 230, 24), False)
@@ -13919,6 +14686,14 @@ class GPXEditorController(NSObject):
         selected = set(self.selected_nrs)
         tracks = [track for track in self.tracks if (scope == "all" or track.nr in selected)
                   and (include_hidden or not track.hidden)]
+        self.change_track_type(tracks, kind)
+
+    @objc.python_method
+    def change_track_type(self, tracks, kind):
+        tracks = [track for track in tracks if track.track_type != kind or (
+            kind == "unassigned" and track.element.findtext(qname("type"), "").strip().casefold()
+            not in {"", "unassigned"}
+        )]
         if not tracks:
             return
         self.push_metadata_undo(tracks)
@@ -14045,6 +14820,8 @@ class GPXEditorController(NSObject):
                 "stage": track.stage_number if track.stage_number is not None else float("inf"),
                 "track_id": (track.stage_number if track.stage_number is not None else float("inf"), track.nr),
                 "type": TYPE_LABELS[track.track_type],
+                "count": getattr(track, "count", True),
+                "show": not track.hidden,
                 "name": track.name.casefold(),
                 "date": metrics["time"] or datetime.max.replace(tzinfo=UTC),
                 "length": metrics["length_km"],
@@ -14175,14 +14952,16 @@ class GPXEditorController(NSObject):
                 if indexes.containsIndex_(index) and index < len(self.tracks)
             ]
             selected_nrs = [self.tracks[row].nr for row in selected_rows]
-        self.set_track_selection(selected_nrs)
+        self.set_track_selection(selected_nrs, from_table=True)
 
     def update_selection_field(self):
         by_id = {track.nr: track for track in self.tracks}
         selected = [by_id[identity] for identity in self.selected_nrs if identity in by_id]
         self.selection_field.setStringValue_(compress_track_numbers([track.track_number for track in selected if track.track_number is not None]))
         unnumbered = sum(track.track_number is None for track in selected)
-        self.selection_field.setToolTip_(f"{len(selected)} track(s) selected; {unnumbered} unnumbered. Enter visible track numbers to replace the selection.")
+        self.selection_field.setToolTip_(f"{len(selected)} track(s) selected; {unnumbered} without Sort Order. Enter Sort Order numbers to replace the selection.")
+        if hasattr(self, "stage_grouping_hint"):
+            self.update_stage_assignment_button()
 
     def highlight_selected_rows(self):
         mutable = objc.lookUpClass("NSMutableIndexSet").alloc().init()
@@ -14306,8 +15085,8 @@ class GPXEditorController(NSObject):
         table.setAllowsMultipleSelection_(False)
         table.setAllowsEmptySelection_(False)
         for identifier, title, width in [
-            ("nr", "Nr.", 55),
-            ("name", "Name", 285),
+            ("nr", "Sort Order", 85),
+            ("name", "Name", 255),
             ("time", "Start Time", 140),
             ("length", "Length km", 80),
         ]:
@@ -14363,11 +15142,15 @@ class GPXEditorController(NSObject):
 
     @objc.IBAction
     def plotSelected_(self, _sender):
-        if not self.selected_tracks() and self.tracks:
-            self.selected_nrs = [self.tracks[0].nr]
+        if not self.selected_tracks() and (visible := self.visible_tracks()):
+            self.selected_nrs = [visible[0].nr]
             self.update_selection_field()
-        selected = self.selected_tracks()
         workspace = getattr(self, "adventure_workspace_delegate", None)
+        selected = [track for track in self.selected_tracks()
+                    if not getattr(track, "hidden", False) or getattr(workspace, "show_hidden_tracks", False)]
+        if not selected:
+            self.set_status("No shown tracks to plot. Use Show or preview a hidden track from its waypoint table.")
+            return
         if (
             workspace is not None
             and selected
@@ -14385,7 +15168,7 @@ class GPXEditorController(NSObject):
             if inspector is not None:
                 inspector.owns_plot_window = False
         recreate = self.track_plot_selection_changed()
-        self.open_plot_window("track", recreate_existing=recreate)
+        self.open_plot_window("track", recreate_existing=recreate, tracks_override=selected)
 
     def track_plot_selection_changed(self) -> bool:
         existing = self.existing_plot_view("track")
@@ -14452,7 +15235,7 @@ class GPXEditorController(NSObject):
             extent = self.extent_for_track_records(track_records)
             if extent is None:
                 return None
-            if any(track.points() for track in track_records):
+            if any(track_has_waypoints(track) for track in track_records):
                 extent = self.fit_extent_to_aspect(extent, (1000, 720))
             else:
                 extent = clamp_extent_to_web_mercator(extent)
@@ -14501,11 +15284,6 @@ class GPXEditorController(NSObject):
         if render_track_plot is None:
             show_alert("Plotting is unavailable.", "The map drawing support could not be loaded.")
             return None
-        try:
-            import contextily as cx
-            configure_contextily_cache(cx, self.tile_cache_dir)
-        except ImportError:
-            pass
         output_dir = Path(tempfile.mkdtemp(prefix="mycamino-gpx-editor-"))
         try:
             if mode == "overview":
@@ -14676,17 +15454,31 @@ class GPXEditorController(NSObject):
     def add_basemap_with_timeout(self, cx, ax, tile_zoom: int, provider: str | None = None):
         """Call Contextily with provider policy and per-tile PDF retry options."""
         selected_provider = str(provider or self.map_provider)
-        with contextily_request_timeout(
+        event = getattr(self, "tile_progress", None)
+        offline = getattr(self, "map_work_offline", False)
+        pausable = getattr(self, "map_pause_on_transfer_failure", False)
+        self.map_unstorable = False
+        refreshing = getattr(self, "snapshot_staging", None) is not None
+        cache_dir = self.tile_cache_dir
+        with cache_in_use(cache_dir), contextily_request_timeout(
             cx, self.map_request_timeout_seconds, selected_provider,
-            cache_only=bool(getattr(self, "map_cache_only", False)),
+            cache_only=bool(offline or getattr(self, "map_cache_only", False)),
             max_attempts=getattr(self, "map_tile_attempts", 1),
             minimum_read_timeout=getattr(self, "map_minimum_read_timeout", 0.0),
             cancel_event=getattr(self, "cancel", None),
             progress=self.set_status if getattr(self, "map_tile_attempts", 1) > 1 else None,
+            tile_event=event,
             provider_name=provider_display_name(selected_provider, getattr(self, "geoapify_style", "osm-bright")),
             wait_for_network=getattr(self, "map_wait_for_network", True),
+            pause_on_transfer_failure=pausable,
         ):
-            with tolerate_missing_tiles(cx) as missing_tile_report:
+            with tolerate_missing_tiles(
+                cx, cache_dir=cache_dir, event=event,
+                use_stale_on_error=False if refreshing else ("offline" if offline else pausable),
+                render_batch=getattr(self, "tile_render_batch", None),
+                on_unstorable=lambda: setattr(self, "map_unstorable", True),
+                force_revalidate=refreshing,
+            ) as missing_tile_report:
                 add_headless_basemap(
                     cx, ax,
                     source=contextily_provider(
@@ -14700,6 +15492,7 @@ class GPXEditorController(NSObject):
                     ),
                     zoom=min(tile_zoom, self.maximum_map_zoom),
                 )
+        schedule_maintenance(cache_dir)
         return missing_tile_report.count
 
     @objc.python_method
@@ -14709,7 +15502,6 @@ class GPXEditorController(NSObject):
         import_done = timing_start
         try:
             import contextily as cx
-            configure_contextily_cache(cx, self.tile_cache_dir)
             import_done = time.perf_counter()
         except ImportError as exc:
             show_alert("Could not render the map viewport.", f"Missing plotting dependency: {exc}")
@@ -14718,7 +15510,7 @@ class GPXEditorController(NSObject):
         requested_tile_zoom = tile_zoom
         extent = self.fit_extent_to_aspect(extent, (1920, 1080))
         tile_zoom, diagnostics = self.effective_tile_zoom(extent, requested_tile_zoom)
-        cache_before = self.count_tile_cache_files()
+        cache_before = self.count_tile_cache_files() if self.debug else None
         provider_name = provider_display_name(self.map_provider)
         try:
             missing_tiles = self.missing_map_tile_count(cx, diagnostics, tile_zoom)
@@ -14758,9 +15550,7 @@ class GPXEditorController(NSObject):
             show_alert("Could not download the map.", f"{message}\n\n{exc}")
             return None
         basemap_done = time.perf_counter()
-        cache_after = self.count_tile_cache_files()
-        if missing_tiles:
-            self.cached_map_tile_urls = None
+        cache_after = self.count_tile_cache_files() if self.debug else None
         for track in tracks:
             for segment in self.display_processed_track(track).segments:
                 projected = [lonlat_to_web_mercator(point.lon, point.lat) for point in segment.points]
@@ -14775,7 +15565,7 @@ class GPXEditorController(NSObject):
                         xs,
                         ys,
                         color=track_color(track, self.project_parameters),
-                        linestyle="--" if track.hidden else "-",
+                        linestyle="--" if not track_contributes(track) else "-",
                         linewidth=4.0,
                         solid_capstyle="round",
                         solid_joinstyle="round",
@@ -15100,7 +15890,10 @@ class GPXEditorController(NSObject):
         if isinstance(entry, VisibilityUndoEntry):
             self.redo_stack.append(entry)
             self.redo_stack = self.redo_stack[-10:]
-            self.apply_visibility_states(entry.before, "Undid track visibility change.")
+            if entry.field == "count":
+                self.apply_count_states(entry.before, "Undid track counting change.")
+            else:
+                self.apply_visibility_states(entry.before, "Undid track visibility change.")
             return
         if isinstance(entry, TrackElementsUndoEntry):
             tracks = {track.nr: track for track in self.tracks}
@@ -15181,7 +15974,10 @@ class GPXEditorController(NSObject):
         if isinstance(entry, VisibilityUndoEntry):
             self.undo_stack.append(entry)
             self.undo_stack = self.undo_stack[-10:]
-            self.apply_visibility_states(entry.after, "Redid track visibility change.")
+            if entry.field == "count":
+                self.apply_count_states(entry.after, "Redid track counting change.")
+            else:
+                self.apply_visibility_states(entry.after, "Redid track visibility change.")
             return
         if isinstance(entry, TrackElementsUndoEntry):
             tracks = {track.nr: track for track in self.tracks}
@@ -15266,6 +16062,8 @@ class GPXEditorController(NSObject):
 
     @objc.IBAction
     def help_(self, _sender):
+        column_help = "\n".join(f"{' '.join(title.splitlines())}: {TRACK_COLUMN_HELP[key]}"
+                                for key, title, _, _ in self.columns)
         text = (
             "FREE BETA-TEST SOFTWARE — NO WARRANTY\n"
             "This testing version may still contain bugs. Please report any problem using the prominent Report a Bug button below. Your feedback helps improve myCamino for everyone.\n"
@@ -15274,12 +16072,16 @@ class GPXEditorController(NSObject):
             "A launch without input starts with one empty track. New Track adds another. Add Tracks loads GPX files into the table. Add Points From Clipboard accepts decimal, DMS, geo:, expanded map-link, KML, and GPX point coordinates. Add Media Points reuses or creates sidecars for only the selected media and adds every located medium as a linked raw waypoint; it never performs place lookup, weather retrieval, map generation, or slideshow generation.\n\n"
             "Estimate Track Times fills missing timestamps from neighbours, existing Adventure media, and measured speeds without changing the route. Find Missing Timestamps locates gaps in their original waypoint rows; the inspector's Previous Missing and Next Missing buttons navigate them. The Time Source column distinguishes recorded, manual and estimated values. Ignore with Do not ask again suppresses only automatic reminders for those tracks in this Adventure; explicit tools and new-media offers remain available. Rebuild Route Times from Media is the separate full-retiming/direction operation. Edit a track name or date directly in the table and press Enter; Esc cancels the edit.\n\n"
             "Click a table row to select a track. Shift-click or drag to select more than one. Double-click a track row to open its waypoint table and fit the track in the map, like pressing Plot. Right-click a selected row to inspect, plot, sort, renumber, duplicate, move, show/hide, join, or delete the complete selection. Right-clicking an unselected track selects only that track; the Average / Total row has no track menu. Duplicates are inserted together after the last selected row. Escape cancels an active table-field edit; Cmd-Z reverses a change that was already committed. While uncached track data is loading, scrolling and selection remain available, and editing is enabled when processing finishes.\n\n"
-            "Sort the table by clicking a column header; clicking the same header again reverses the direction. Date & Time sorting uses the special placement rule for untimed or zero-duration tracks. The context-menu Sort Selected Tracks dialog provides criterion and direction explicitly. If more than one table row is selected, sorting only reorders those selected rows and leaves all other rows fixed in place. If zero or one row is selected, header sorting applies to the full table. Drag selected rows to reorder tracks. Renumber… previews Track Numbers or Stage Numbers for Selected or All tracks, optionally including hidden tracks. Enter the first number or leave it blank to continue the preceding row. Conflicts with untouched tracks are blocked. Edit Stage cells directly to group tracks; Track IDs remain stable in persistent Track Number order, including hidden tracks. Set Type… assigns a type, and Select by Type… replaces the selection. Types and colors are configured under Track Types in Settings. These metadata edits retain cached metrics and the current viewport. Hidden rows remain numbered but use dashed light gray routes and excluded from the bold summary row's visible-track count. Press Backspace/Delete to delete selected tracks after confirmation.\n\n"
-            "Use the selection field to type visible track numbers such as 1,3-5; unnumbered tracks can be selected in the table. Select All and Unselect All change the current track selection. Invert Selection selects unselected tracks and deselects the others, including hidden tracks. Renumber offers Assign Numbers or Clear Numbers, Track Numbers or Stage Numbers, Selected or All, and Include Hidden; clearing also offers Both. Preview and confirm the changes. A Stage cell may also be cleared directly. Undo restores changed values. Internal identities and file references never change when renumbering. Join Tracks merges selected tracks into the first selected track. Set Anchorpoint uses the first point of the current first selected track for distance calculations.\n\n"
-            "Plot Overview opens an overview using the configured map service. Selected tracks are dark blue, other tracks are light blue, and marked waypoint ranges remain red. Click a track in the overview to select it in the table. In the Adventure Map, double-click a track to open the Track Table; double-click it there to open the waypoint table. The map context menu can open either table directly.\n\n"
+            "Sort the table by clicking a column header; clicking the same header again reverses the direction. Date & Time sorting uses the special placement rule for untimed or zero-duration tracks. The context-menu Sort Selected Tracks dialog provides criterion and direction explicitly. If more than one table row is selected, sorting only reorders those selected rows and leaves all other rows fixed in place. If zero or one row is selected, header sorting applies to the full table. Drag selected rows to reorder tracks. Renumber… previews changes to Sort Order or Stage Number for Selected or All tracks, optionally including hidden tracks. Enter the first number or leave it blank to continue the preceding row. Conflicts with untouched tracks are blocked. Edit Stage Number cells directly to group tracks; Track ID suffixes follow Sort Order, including hidden tracks. Set Type… assigns a type, and Select by Type… replaces the selection. Types and colors are configured under Track Types in Settings. These metadata edits retain cached metrics and the current viewport. Hidden rows remain numbered but use dashed light gray routes and are excluded from the bold summary row's visible-track count. Press Backspace/Delete to delete selected tracks after confirmation.\n\n"
+            "Use the selection field to type Sort Order numbers such as 1,3-5; unnumbered tracks can be selected in the table. Select All and Unselect All change the current track selection. Invert Selection selects unselected tracks and deselects the others, including hidden tracks. Renumber can assign or clear Sort Order or Stage Number, and can clear both. Preview and confirm the changes. A Stage Number cell may also be cleared directly. Undo restores changed values. Internal identities and file references never change when renumbering. Join Tracks merges selected tracks into the first selected track. Set Anchorpoint uses the first point of the current first selected track for distance calculations.\n\n"
+            "Show controls normal maps, reports and slideshows. Count controls journey totals and averages, and only applies when Show is checked. Shown tracks with Count off still display and play, with a dashed route in their type color. Hidden rows are struck through; explicit map previews show their routes dashed in gray.\n\n"
+            "To group tracks into one stage, select them and choose Assign to Stage from the selection controls, the Track menu, or the right-click menu. Assign to Stage gives every selected track the same Stage Number; Renumber gives them consecutive numbers. You can also edit Stage Number directly. For example, two tracks in Stage 7 become 7a and 7b without joining their routes. Tracks on the same date are not grouped automatically.\n\n"
+            "TRACK TABLE COLUMNS\nHover over any column header for a quick explanation. N/A means the measurement is unavailable.\n"
+            f"{column_help}\n\n"
+            "Plot Overview opens an overview using the configured map service. Routes use their track-type colors, selected routes have a stronger outline, and marked waypoint ranges remain red. Click a track in the overview to select it in the table. In the Adventure Map, double-click a track to open the Track Table; double-click it there to open the waypoint table. The map context menu can open either table directly.\n\n"
             "Plot Track(s) opens a detailed map for the selected track; an empty track starts on a world map. Right-click Create Waypoint Here to add its first or a later point. View File opens the original GPX source file in TextEdit. Click a map to move the cursor dot and direction arrow to the nearest waypoint; drag to pan. Double-click a linked media point to view its photo or video, or another point to open its waypoint inspector. Press i to show or hide point information; Escape hides it; h shows map keys; a sets the anchorpoint; + and - zoom; c centers on the cursor; z zooms to the current selection; Shift-Z fits the current track; A shows all Adventure tracks; p changes photo-thumbnail display; s saves PNG; q closes the plot window. In the track map, m or Shift-click starts a marked range. Its red segment can be copied, cut, deleted, or dragged through its context menu and long-click gesture. Right-click elsewhere to paste copied points after the nearest waypoint.\n\n"
             "Inspect Track opens all raw waypoints of one track. The read-only XY and Elevation status columns explain quality filtering and interpolation; the header shows retained/raw counts. The processing summary above the main table shows the active XY smoothing, spacing, elevation smoothing, error, and HDOP/VDOP limits. Statistics, maps, PDFs, profiles, and timing use this common segment-aware processed geometry while saved GPX points remain unchanged.\n\n"
-            "The gear button edits GPX processing, PDF, and map-service settings. Manage Map Provider opens the shared provider setup, account links, and secure Keychain registration; Esri and Custom XYZ are completed manually in Map Service. Set a smoothing, spacing, or quality limit to zero to disable it. A standalone editor keeps these settings for future sessions; an editor opened from an Adventure stores them with that Adventure. The Output file field shows where the GPX will be written; edit it and press Enter, use the folder button, or press Save to save there. Existing GPX files are backed up as .bak before they are overwritten. PNG saves the currently open track plot image. PDF exports the track table and lets you choose columns, page orientation, folder, and filename. Save & Exit saves and closes the editor. Quit asks whether to save unsaved changes. A recovery file is written periodically while there are unsaved changes."
+            "The gear button edits GPX processing, report, and map-service settings. Manage Map Provider opens the shared provider setup, account links, and secure Keychain registration; Esri and Custom XYZ are completed manually in Map Service. Set a smoothing, spacing, or quality limit to zero to disable it. A standalone editor keeps these settings for future sessions; an editor opened from an Adventure stores them with that Adventure. The Output file field shows where the GPX will be written; edit it and press Enter, use the folder button, or press Save to save there. Existing GPX files are backed up as .bak before they are overwritten. PNG saves the currently open track plot image. Export creates a PDF or editable Word report with your chosen tracks, columns, maps, and elevation profiles. Save & Exit saves and closes the editor. Quit asks whether to save unsaved changes. A recovery file is written periodically while there are unsaved changes."
         )
         self.show_scrollable_help("myCamino GPX Editor Help", text)
 
@@ -15523,7 +16325,7 @@ def build_gpx_editor_menu(controller, window_menu_coordinator=None):
     file_menu.addItem_(menu_item("Add GPX Files…", "addTracks:", controller, "o", NSEventModifierFlagCommand))
     file_menu.addItem_(menu_item("Save", "save:", controller, "s", NSEventModifierFlagCommand))
     file_menu.addItem_(menu_item("Save Selected Tracks As…", "saveSelectedTracksAs:", controller))
-    file_menu.addItem_(menu_item("PDF Summary…", "exportPdf:", controller))
+    file_menu.addItem_(menu_item("Diary Export…", "exportPdf:", controller))
 
     edit_menu = add_menu(main_menu, "Edit")
     edit_menu.addItem_(menu_item("Undo", "undo:", controller, "z", NSEventModifierFlagCommand))
@@ -15540,6 +16342,7 @@ def build_gpx_editor_menu(controller, window_menu_coordinator=None):
         ("Find Missing Timestamps…", "findMissingTimestamps:"),
         ("Rebuild Route Times from Media…", "rebuildRouteTimesFromMedia:"),
         ("Renumber…", "renumberTracks:"),
+        ("Assign to Stage…", "assignToStage:"),
         ("Set Track Type…", "setTrackType:"),
         ("Select Tracks by Type…", "selectTracksByType:"),
         ("Invert Selection", "invertTrackSelection:"),
@@ -15626,7 +16429,7 @@ def show_gpx_editor(
     controller.media_context = dict(media_context or {})
     if output_file is not None:
         controller.set_output_path(Path(output_file).expanduser().resolve())
-    controller.pdf_only_loading = bool(open_pdf_summary and not show_window)
+    controller.pdf_only_loading = not show_window
     if show_window:
         controller.show()
     if open_pdf_summary:
@@ -15711,7 +16514,7 @@ def export_pdf_summary_from_paths(
     """Return a retained, nonmodal PDF controller; its editor stays hidden."""
     paths = [Path(path).expanduser().resolve() for path in gpx_paths or []]
     if not paths:
-        show_alert("No GPX file selected.", "Select a GPX file before exporting a PDF summary.")
+        show_alert("No GPX file selected.", "Select a GPX file before exporting a report.")
         return None
     controller = show_gpx_editor(
         paths, output_file=output_file, debug=debug, settings=settings,

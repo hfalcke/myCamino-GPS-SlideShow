@@ -6,10 +6,13 @@ import unittest
 
 from adventure_parameters import (
     add_accepted_render_signature,
+    DIARY_EXPORT_SECTION,
     map_render_signature_matches,
     PARAMETER_SCHEMA_VERSION,
     SECTION_ORDER,
     default_parameters,
+    EDITOR_PARAMETER_KEYS,
+    EDITOR_PARAMETER_SECTIONS,
     map_affecting_parameter_keys,
     normalize_parameter_value,
     normalize_parameters,
@@ -23,6 +26,32 @@ from adventure_parameters import (
 
 
 class AdventureParameterTests(unittest.TestCase):
+    def test_stage_heading_settings_default_to_all_and_round_trip(self):
+        keys = ("pdf.stage_heading_identity", "pdf.stage_heading_details")
+        for values in (default_parameters(), normalize_parameters({"version": 1, "values": {}})):
+            self.assertEqual(tuple(values[key] for key in keys), ("both", "both"))
+        changes = dict(zip(keys, ("number", "length")))
+        self.assertEqual({key: normalize_parameters(parameter_payload(changes))[key] for key in keys}, changes)
+        self.assertTrue(set(keys) <= set(EDITOR_PARAMETER_KEYS))
+        self.assertTrue(set(keys).isdisjoint(map_affecting_parameter_keys()))
+        self.assertEqual({(spec.key, spec.subsection) for spec in visible_specs_for_section(DIARY_EXPORT_SECTION)
+                          if spec.key in keys}, {(key, "Stage Heading") for key in keys})
+
+    def test_report_profile_settings_round_trip_without_migration(self):
+        legacy = normalize_parameters({"version": PARAMETER_SCHEMA_VERSION, "values": {}})
+        self.assertEqual(legacy["pdf.profile_y_start"], "minimum")
+        self.assertEqual(legacy["pdf.profile_y_span_mode"], "minimum")
+        self.assertEqual(legacy["pdf.profile_min_span_m"], 500)
+        saved = normalize_parameters(parameter_payload(dict(legacy, **{
+            "pdf.profile_y_start": "zero", "pdf.profile_y_span_mode": "maximum", "pdf.profile_min_span_m": 750,
+        })))
+        self.assertEqual(saved["pdf.profile_y_start"], "zero")
+        self.assertEqual(saved["pdf.profile_y_span_mode"], "maximum")
+        self.assertEqual(saved["pdf.profile_min_span_m"], 750)
+        self.assertIn("pdf.profile_min_span_m", validate_parameters({"pdf.profile_min_span_m": 0}))
+        self.assertTrue(all(spec.subsection == "Elevation Profile" for spec in visible_specs_for_section(DIARY_EXPORT_SECTION)
+                            if spec.key.startswith("pdf.profile_")))
+
     def test_prefix_controls_are_display_only_and_independent_with_legacy_preservation(self):
         values = normalize_parameters({'version': 28, 'values': {'trackmaps.remove_name_prefix': 'JW'}})
         self.assertEqual(values['slideshow.remove_name_prefix'], 'JW')
@@ -37,7 +66,7 @@ class AdventureParameterTests(unittest.TestCase):
             visible = {spec.key for spec in visible_specs_for_section('Map Generation', restored, advanced)}
             self.assertNotIn('trackmaps.remove_name_prefix', visible)
         self.assertIn('slideshow.remove_name_prefix', {s.key for s in visible_specs_for_section('Slide Show')})
-        self.assertIn('pdf.remove_name_prefix', {s.key for s in visible_specs_for_section('PDF Export')})
+        self.assertIn('pdf.remove_name_prefix', {s.key for s in visible_specs_for_section(DIARY_EXPORT_SECTION)})
     def test_pdf_break_default_is_twenty_minutes_in_new_and_older_adventures(self):
         self.assertEqual(default_parameters()["pdf.break_duration_minutes"], 20)
         migrated = normalize_parameters({"version": 27, "values": {"pdf.break_duration_minutes": 30}})
@@ -257,10 +286,13 @@ class AdventureParameterTests(unittest.TestCase):
         self.assertIn("locations.pacing_min_seconds", errors)
         self.assertIn("locations.pacing_max_seconds", errors)
 
-    def test_common_gpx_and_pdf_sections_are_not_empty(self):
+    def test_common_gpx_and_diary_export_sections_are_not_empty(self):
         values = default_parameters()
+        for sections in (SECTION_ORDER, EDITOR_PARAMETER_SECTIONS):
+            self.assertIn("Diary Export", sections)
+            self.assertNotIn("PDF Export", sections)
         self.assertGreater(len(visible_specs_for_section("GPX Processing", values)), 0)
-        self.assertGreater(len(visible_specs_for_section("PDF Export", values)), 0)
+        self.assertGreater(len(visible_specs_for_section(DIARY_EXPORT_SECTION, values)), 0)
 
     def test_time_lapse_settings_are_a_slideshow_subsection(self):
         values = default_parameters()

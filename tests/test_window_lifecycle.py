@@ -190,18 +190,18 @@ class SharedToolTests(unittest.TestCase):
         self.assertIsNone(controller.pdf_summary_poll_timer)
 
     def test_closing_media_viewer_hides_and_stops_video_without_destroying_it(self):
-        from GPSTrackShowGUI import GPXTrackerController, SlideShowMediaViewerDelegate
+        from cocoa_media_viewer import CocoaMediaViewer, MediaViewerDelegate
 
         window = Mock()
-        controller = SimpleNamespace(media_viewer_window=window, media_viewer_hint_timer=Mock(), stop_media_viewer_video=Mock())
-        GPXTrackerController.close_media_viewer(controller)
-        controller.stop_media_viewer_video.assert_called_once()
+        controller = SimpleNamespace(window=window, timer=Mock(), _invalidate_session=Mock())
+        invoke(CocoaMediaViewer.close_, controller, None)
+        controller._invalidate_session.assert_called_once()
         window.orderOut_.assert_called_once()
         window.close.assert_not_called()
-        self.assertIs(controller.media_viewer_window, window)
-        controller.close_media_viewer = Mock()
-        self.assertFalse(invoke(SlideShowMediaViewerDelegate.windowShouldClose_, SimpleNamespace(controller=controller), window))
-        controller.close_media_viewer.assert_called_once()
+        self.assertIs(controller.window, window)
+        controller.close_ = Mock()
+        self.assertFalse(invoke(MediaViewerDelegate.windowShouldClose_, SimpleNamespace(controller=controller), window))
+        controller.close_.assert_called_once_with(None)
 
     def test_retired_callbacks_are_inert_even_with_malformed_payloads(self):
         from GPSTrackShowGUI import GPXTrackerController

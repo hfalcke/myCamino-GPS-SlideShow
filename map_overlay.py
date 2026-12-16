@@ -71,6 +71,14 @@ def overlay_track_presentation(metadata: dict, segment_index: int, stage_kind: s
     return kind, is_hidden
 
 
+def overlay_track_counts(metadata, segment_index, stage_kind):
+    values = metadata.get("overlay_count_tracks") or ()
+    counted = values[segment_index] if segment_index < len(values) else True
+    if stage_kind == "gpx_track" and not metadata.get("stage_plan_version"):
+        counted = metadata.get("count", counted)
+    return bool(counted)
+
+
 def normalize_overlay_mode(stage_kind: str, mode: object) -> str:
     """Validate an overlay mode and return a safe default for the stage kind."""
     normalized = str(mode or "").strip().lower().replace("-", "_")

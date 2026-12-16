@@ -6,10 +6,11 @@ from __future__ import annotations
 import io
 import math
 from dataclasses import dataclass
+from functools import lru_cache, partial
 from pathlib import Path
+from types import SimpleNamespace
 
 from map_provider_utils import (
-    configure_contextily_cache,
     contextily_provider,
     contextily_request_timeout,
     provider_tile_url,
@@ -372,31 +373,56 @@ def load_tile_png(
     custom_attribution: str = "",
     maximum_zoom: int = 19,
     credential_id: str = "default",
-) -> bytes:
-    """Load one tile through Contextily's persistent cache and provider policy."""
+    geoapify_style: str = "osm-bright",
+    with_freshness: bool = False,
+    cache_probe: bool = False,
+    source_factory=None,
+    cancel_event=None,
+) -> bytes | tuple[bytes, float | None] | None:
+    """Load one tile through the shared persistent cache and provider policy."""
+    from map_tile_cache import cache_for, schedule_maintenance
+    if source_factory is None:
+        source_factory = _viewport_tile_source(provider, custom_url, custom_attribution,
+                                               maximum_zoom, credential_id, geoapify_style)
+    source = source_factory()
+    url = provider_tile_url(source, tile.x, tile.y, tile.zoom)
+    cache = cache_for(cache_dir)
+    if cache_probe:
+        return cache.read_fresh_raster(url)
     import contextily as cx
     from PIL import Image
 
-    configure_contextily_cache(cx, cache_dir)
-    source = contextily_provider(
-        cx,
-        provider,
-        custom_url,
-        custom_attribution,
-        maximum_zoom,
-        credential_id,
-    )
-    url = provider_tile_url(source, tile.x, tile.y, tile.zoom)
-    cached_fetch = cx.tile.memory.cache(cx.tile._fetch_tile)
     # Interactive viewports request only visible tiles. Two workers may fetch
     # them concurrently; generated maps retain the conservative provider pace.
-    with contextily_request_timeout(
-        cx,
-        timeout_seconds,
-        provider,
-        minimum_interval_seconds=0.0,
-    ):
-        array = cached_fetch(url, 0, 1, {})
+    try:
+        with contextily_request_timeout(
+            cx, timeout_seconds, provider, minimum_interval_seconds=0.0,
+            cancel_event=cancel_event,
+        ):
+            array, fresh_until = cache.fetch(url, {}, cx.tile.requests.get, with_freshness=True)
+    finally:
+        schedule_maintenance(cache_dir)
     output = io.BytesIO()
     Image.fromarray(array).save(output, format="PNG")
-    return output.getvalue()
+    png = output.getvalue()
+    return (png, fresh_until) if with_freshness else png
+
+
+def _viewport_tile_source(provider, custom_url, custom_attribution, maximum_zoom, credential_id, geoapify_style):
+    @lru_cache(maxsize=1)
+    def source():
+        import xyzservices.providers as providers
+
+        return contextily_provider(SimpleNamespace(providers=providers), provider, custom_url, custom_attribution, maximum_zoom,
+                                  credential_id, geoapify_style=geoapify_style)
+
+    return source
+
+
+def viewport_tile_loader(*, provider, cache_dir, timeout_seconds, custom_url, custom_attribution,
+                         maximum_zoom, credential_id, geoapify_style):
+    """Share source/Keychain resolution between disk probes and transfer workers for one viewport."""
+    return partial(load_tile_png, provider=provider, cache_dir=cache_dir, timeout_seconds=timeout_seconds,
+                   with_freshness=True, source_factory=_viewport_tile_source(
+                       provider, custom_url, custom_attribution, maximum_zoom, credential_id, geoapify_style,
+                   ))

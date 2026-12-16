@@ -3,6 +3,8 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from bisect import bisect_left
+from collections import Counter
 import hashlib
 import math
 from pathlib import Path
@@ -11,6 +13,7 @@ import re
 
 STAGE_PLAN_VERSION = 1
 _TRACK_CONTEXT = re.compile(r"^#Track:\s*internal_id=(\d+)(?:\s*,\s*(before|after|between|adjacent_before|adjacent_after|route))?\s*$", re.I)
+_MAP_BOUNDARY = ("#map:", "#mapbefore:", "#mapafter:", "#mediamap:", "#overviewmap:")
 
 
 def parse_track_context(line):
@@ -23,6 +26,31 @@ def parse_track_context(line):
 
 def track_context_line(identity, relation="route"):
     return f"#Track: internal_id={int(identity)}" + (f", {relation}" if relation != "route" else "")
+
+
+def has_track_context(lines):
+    from slideshow_control_format import split_disabled_control_line
+
+    return any(parse_track_context(split_disabled_control_line(str(line).strip())[1]) for line in lines)
+
+
+def control_track_owners(lines):
+    """Track identities for structural contexts and photo/video rows only."""
+    from slideshow_control_format import split_disabled_control_line
+
+    owner = None
+    for line in lines:
+        _, content = split_disabled_control_line(str(line).strip())
+        text = content.strip()
+        context = parse_track_context(text)
+        if context:
+            owner = context[0]
+            yield owner
+        elif text.lower().startswith(_MAP_BOUNDARY):
+            owner = None
+            yield None
+        else:
+            yield owner if text and not text.startswith("#") else None
 
 
 def normalize_track_start(value):
@@ -81,6 +109,243 @@ def timestamp(value):
             except ValueError:
                 pass
     return None
+
+
+def control_media_datetime(date_text, time_text, reference=None):
+    """Resolve the authored capture time without inventing a date or time."""
+    day = str(date_text or "").rsplit(",", 1)[-1].strip()
+    clock = str(time_text or "").strip()
+    if not re.fullmatch(r"[0-9]{2}:[0-9]{2}(?::[0-9]{2})?", clock):
+        return None
+    for pattern in ("%d.%m.%Y", "%Y-%m-%d"):
+        try:
+            result = datetime.strptime(f"{day} {clock}", pattern + (" %H:%M:%S" if len(clock) == 8 else " %H:%M"))
+        except ValueError:
+            continue
+        return result.replace(tzinfo=reference.tzinfo) if reference is not None else result
+    return None
+
+
+def capture_datetime(path, date_text, time_text, reference=None, *, read_sidecar=None):
+    """Use the same existing sidecar and control-row precedence as playback."""
+    from plot_metadata_utils import media_sidecar_matches_media, media_sidecar_path, read_photo_metadata
+
+    try:
+        sidecar = media_sidecar_path(path)
+        metadata = read_sidecar(sidecar, path) if read_sidecar else read_photo_metadata(sidecar)
+    except (OSError, ValueError, TypeError):
+        metadata = None
+    raw = metadata.get("datetime_iso") if media_sidecar_matches_media(metadata, path) else None
+    if isinstance(raw, str) and re.match(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", raw.strip()):
+        try:
+            actual = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            return actual.replace(tzinfo=reference.tzinfo) if actual.tzinfo is None and reference else actual
+        except ValueError:
+            pass
+    return control_media_datetime(date_text, time_text, reference)
+
+
+def track_time_bounds(row):
+    """Get usable absolute bounds from a compact track row."""
+    if not row.get("has_absolute_time", True):
+        return None
+    start, end = timestamp(row.get("start_time")), timestamp(row.get("end_time"))
+    if start is not None and end is not None and start.astimezone(timezone.utc) < end.astimezone(timezone.utc):
+        return start, end
+    return None
+
+
+def walker_time_position(when, bounds):
+    """Return a clamped position and relation, comparing absolute instants."""
+    if when is None or bounds is None:
+        return None, None
+    start, end = (value.astimezone(timezone.utc) for value in bounds)
+    elapsed = (when.astimezone(timezone.utc) - start).total_seconds()
+    span = (end - start).total_seconds()
+    if span <= 0:
+        return None, None
+    if elapsed < 0:
+        return 0., "before"
+    if elapsed > span:
+        return 1., "after"
+    return elapsed / span, "route"
+
+
+def explicit_media_members(contexts):
+    """Explicit relations opt their member out of inference in this block."""
+    return {identity for identity, relation in contexts if relation != "route"}
+
+
+@dataclass(frozen=True)
+class ControlSimplification:
+    original_text: str
+    replacement_text: str
+    retained_rows: dict
+    changes: tuple
+    kept: tuple
+    dependencies: tuple = ()
+
+
+def has_deprecated_track_rows(lines):
+    from slideshow_control_format import split_disabled_control_line
+
+    for line in lines:
+        disabled, content = split_disabled_control_line(line)
+        if not disabled and (
+            content.lower().startswith(("#mapbefore:", "#mapafter:"))
+            or ((context := parse_track_context(content)) and context[1] != "route")
+        ):
+            return True
+    return False
+
+
+def simplify_track_contexts(text, tracks, media_time, timeline_bounds=None):
+    """Prove equivalence per member run; preserve the rest of the document verbatim."""
+    from slideshow_control_format import compile_repeat_ranges, parse_control_directive, split_disabled_control_line
+
+    physical = text.splitlines(keepends=True)
+    positions = [index for index, line in enumerate(physical) if line.strip()]
+    lines = [physical[index].strip() for index in positions]
+    decoded = [split_disabled_control_line(line) for line in lines]
+    contexts = [parse_track_context(content) for _, content in decoded]
+    timing_actions = {"set_time", "set_date", "ignore_time"}
+    steered, flow = set(), set()
+    try:
+        compile_repeat_ranges(lines)
+        for index, (disabled, content) in enumerate(decoded):
+            directive = None if disabled else parse_control_directive(content)
+            if directive:
+                kinds = {action.kind for action in directive.actions}
+                if kinds & {"goto", "end"}:
+                    return None  # The execution path may skip an arbitrary structural row.
+                if "label" in kinds:
+                    flow.add(index)
+        # A one-shot control can skip media excluded by track visibility.
+        for include_hidden in (False, True):
+            playback = filter_hidden_track_lines(lines, tracks, include_hidden)
+            pending = False
+            repeats = [scope for scope in compile_repeat_ranges(playback, strict=False)
+                       if scope.family == "control" and any(action.kind in timing_actions
+                                                           for action in scope.directive.actions)]
+            for index, content in enumerate(playback):
+                directive = None if content.startswith("# ") else parse_control_directive(content)
+                if directive:
+                    pending |= any(action.kind in timing_actions for action in directive.actions)
+                elif not content.startswith("#"):
+                    if pending or any(scope.source_row < index < scope.end_row for scope in repeats):
+                        steered.add(index)
+                    pending = False
+    except ValueError:
+        return None
+
+    bounds = {track_identity(row): track_time_bounds(row) for row in tracks}
+    flow = sorted(flow)
+    dates, active_date = [], None
+    for disabled, content in decoded:
+        if not disabled and content.lower().startswith(("#datum:", "#date:")):
+            active_date = content.partition(":")[2].strip()
+        dates.append(active_date)
+
+    maps = [i for i, (_, content) in enumerate(decoded) if content.lower().startswith(_MAP_BOUNDARY)]
+    rewrites, removals, changes, kept = {}, set(), [], []
+    for start, stop in zip(maps, [*maps[1:], len(lines)]):
+        disabled, map_row = decoded[start]
+        if disabled or not map_row.lower().startswith("#map:"):
+            if not disabled and map_row.lower().startswith(("#mapbefore:", "#mapafter:")):
+                kept.append(f"Keep row {start + 1}: {map_row} (legacy map boundary).")
+            continue
+        members = [i for i in range(start + 1, stop) if contexts[i]]
+        runs = []
+        for index in members:
+            if not runs or contexts[runs[-1][0]][0] != contexts[index][0]:
+                runs.append([])
+            runs[-1].append(index)
+        run_counts = Counter(contexts[run[0]][0] for run in runs)
+        for run, end in zip(runs, [*(run[0] for run in runs[1:]), stop]):
+            identity = contexts[run[0]][0]
+            relations = [contexts[i][1] for i in run]
+            if not any(relation != "route" for relation in relations):
+                continue
+            reason = None
+            authored_bounds = bounds.get(identity)
+            actual_bounds = timeline_bounds(identity) if authored_bounds and timeline_bounds else authored_bounds
+            # Compact summaries round to seconds; the player uses full precision.
+            if (not authored_bounds or not actual_bounds or not all(
+                left and right and abs((left.astimezone(timezone.utc) - right.astimezone(timezone.utc)).total_seconds()) < 1.
+                for left, right in zip(authored_bounds, actual_bounds)
+            )):
+                reason = "no matching absolute track timeline"
+            elif run_counts[identity] != 1 or any(decoded[i][0] for i in run):
+                reason = "repeated or disabled track context"
+            elif bisect_left(flow, run[0]) != bisect_left(flow, end):
+                reason = "a control label may enter this run"
+            elif (relations.count("route") != 1 or any(
+                (relation in {"after", "adjacent_after"}) != (n > relations.index("route"))
+                for n, relation in enumerate(relations) if relation != "route"
+            )):
+                reason = "authored relation order is significant"
+            previous = 0.
+            if not reason:
+                for marker, limit in zip(run, [*run[1:], end]):
+                    relation = contexts[marker][1]
+                    expected = ("route" if relation == "route" else
+                                "after" if relation in {"after", "adjacent_after"} else "before")
+                    for index in range(marker + 1, limit):
+                        off, content = decoded[index]
+                        if off or content.startswith("#"):
+                            continue
+                        fields = content.split("|")
+                        clock = fields[1] if len(fields) >= 2 else None
+                        when = media_time(fields[0].strip(), dates[index], clock, actual_bounds[0])
+                        modern_time = media_time(fields[0].strip(), dates[index], clock, None)
+                        position, inferred = walker_time_position(modern_time, actual_bounds)
+                        legacy_position, legacy_relation = walker_time_position(when, actual_bounds)
+                        _, authored = walker_time_position(
+                            control_media_datetime(dates[index], clock), authored_bounds)
+                        if (index in steered or inferred != expected or legacy_relation != expected
+                                or position < previous or (expected == "route" and position != legacy_position)):
+                            reason = "missing, steered, out-of-order, or different walker timing"
+                            break
+                        if len(fields) > 2 and (authored in {"before", "after"}) != (relation != "route"):
+                            reason = "the authored map coverage would change"
+                            break
+                        previous = position
+                    if reason:
+                        break
+            if reason:
+                kept.extend(f"Keep row {i + 1}: {lines[i]} ({reason})." for i in run)
+                continue
+            first = run[0]
+            if relations[0] != "route":
+                rewrites[first] = track_context_line(identity)
+                changes.append(f"Row {first + 1}: {lines[first]} → {rewrites[first]}")
+            removals.update(run[1:])
+            changes.extend(f"Remove row {i + 1}: {lines[i]}" for i in run[1:])
+
+    if not changes:
+        return None
+    replacement, retained = [], {}
+    logical_by_physical = {source: row for row, source in enumerate(positions)}
+    for index, line in enumerate(physical):
+        row = logical_by_physical.get(index)
+        if row in removals:
+            continue
+        if row is not None:
+            retained[row] = len(retained)
+        if row in rewrites:
+            content = line.rstrip("\r\n")
+            line = content[:len(content) - len(content.lstrip())] + rewrites[row] + line[len(content):]
+        replacement.append(line)
+    replacement_text = "".join(replacement)
+    if attached_media_points(lines, tracks) != attached_media_points(replacement_text.splitlines(), tracks):
+        return None
+    for include_hidden in (False, True):
+        updated = [line.strip() for line in replacement_text.splitlines() if line.strip()]
+        left = filter_hidden_track_lines(lines, tracks, include_hidden)
+        right = filter_hidden_track_lines(updated, tracks, include_hidden)
+        if any(left[i] != right[j] for i, j in retained.items() if not contexts[i]):
+            return None
+    return ControlSimplification(text, replacement_text, retained, tuple(changes), tuple(kept))
 
 
 def track_identity(row):
@@ -200,7 +465,9 @@ def missing_stage_route_insertions(lines, tracks, *, include_hidden=False):
 
 
 def stage_statistics(members):
-    visible = [row for row in members if not row.get("hidden")]
+    from track_types import track_contributes
+
+    visible = list(filter(track_contributes, members))
     total = {key: 0.0 for key in ("track_length_km", "duration_seconds", "ascent_m", "descent_m")}
     for row in visible:
         total["track_length_km"] += float(row.get("length_km", row.get("laenge_km", 0)) or 0)
@@ -213,27 +480,50 @@ def stage_statistics(members):
     return total
 
 
-def attached_media_points(lines):
+def attached_media_points(lines, tracks=()):
     """Read authored off-route positions without opening media or sidecars."""
-    result, context = {}, None
-    for line in lines:
-        text = str(line).strip()
-        if text.lower().startswith(("#map:", "#mapbefore:", "#mapafter:", "#mediamap:")):
-            context = None
-        parsed = parse_track_context(text)
-        if parsed:
-            context = parsed
-        elif context and context[1] != "route" and text and not text.startswith("#"):
+    from slideshow_control_format import split_disabled_control_line
+
+    # Match the saved compact summary even when launch has a full-precision
+    # prepared GPX in memory. The authored rows have whole-second precision.
+    bounds = {track_identity(row): tuple(value.replace(microsecond=0) for value in bound)
+              for row in tracks if (bound := track_time_bounds(row))}
+    lines = [split_disabled_control_line(str(line).strip()) for line in lines]
+    starts = [i for i, (_, text) in enumerate(lines) if text.lower().startswith(_MAP_BOUNDARY)]
+    result, date_text = {}, None
+    for start, end in zip([-1, *starts], [*starts, len(lines)]):
+        block = lines[start + 1:end]
+        explicit = explicit_media_members(context for disabled, text in block
+                                          if not disabled and (context := parse_track_context(text)))
+        context = None
+        for disabled, text in block:
+            if (parsed := parse_track_context(text)) is not None:
+                context = None if disabled else parsed
+                continue
+            if disabled:
+                continue
+            if text.lower().startswith(("#datum:", "#date:")):
+                date_text = text.partition(":")[2].strip()
+            if not context or not text or text.startswith("#"):
+                continue
+            identity, relation = context
             fields = text.split("|")
             if len(fields) < 3:
                 continue
+            if relation == "route":
+                route_bounds = bounds.get(identity)
+                if identity in explicit or route_bounds is None:
+                    continue
+                when = control_media_datetime(date_text, fields[1])
+                if walker_time_position(when, route_bounds)[1] not in {"before", "after"}:
+                    continue
             try:
                 point = tuple(float(value.strip()) for value in fields[2].split(","))
             except ValueError:
                 continue
             if _valid_coordinate(point):
-                result.setdefault(context[0], []).append({"lat": point[0], "lon": point[1],
-                                                         "source_name": fields[0].strip()})
+                result.setdefault(identity, []).append({"lat": point[0], "lon": point[1],
+                                                        "source_name": fields[0].strip()})
     return result
 
 
@@ -401,39 +691,111 @@ def bounded_media_extent(extent, coordinates, maximum_expansion=0.20):
 
 
 def filter_hidden_track_lines(lines, tracks, include_hidden=False):
-    """Playback-only filtering. Legacy files are deliberately not reinterpreted."""
-    if include_hidden or not any(parse_track_context(line) for line in lines):
-        return list(lines)
-    hidden = {track_identity(row) for row in tracks if row.get("hidden")}
+    """Keep row indexes; recognize explicit member contexts or unambiguous legacy map ownership."""
+    from slideshow_control_format import split_disabled_control_line
+    from filename_matching import filename_comparison_key
+    from track_map_layout_utils import canonical_track_map_name
+
+    lines = list(lines)
+    parsed = [split_disabled_control_line(str(line).strip()) for line in lines]
+    contexts = [parse_track_context(text) for _, text in parsed]
+    hidden = {track_identity(row) for row in tracks if row.get("hidden") and not include_hidden}
+    map_owners = {}
+    for row in tracks:
+        # A summary written before Count existed must not reinterpret a legacy list.
+        if "count" not in row:
+            continue
+        path = row.get("track_plot_image_filename")
+        if path:
+            key = filename_comparison_key(canonical_track_map_name(Path(path).name), case_sensitive=False)
+            map_owners.setdefault(key, set()).add(track_identity(row))
     result = list(lines)
-    owner = None
+    exclude_owner = False
     maps = []
-    for index, line in enumerate(lines):
-        if line.strip().startswith(("#Map:", "#MapBefore:", "#MapAfter:", "#MediaMap:")):
+    for index, (disabled, text) in enumerate(parsed):
+        if text.lower().startswith(_MAP_BOUNDARY[:-1]):
             maps.append(index)
-            owner = None
-        context = parse_track_context(line)
+        if text.lower().startswith(_MAP_BOUNDARY):
+            exclude_owner = False
+        context = contexts[index]
         if context:
-            owner = context[0]
-            if owner in hidden:
+            exclude_owner = disabled or context[0] in hidden
+            if exclude_owner and not disabled:
                 result[index] = "# Excluded hidden track"
-        elif owner in hidden and line.strip() and not line.lstrip().startswith("#"):
+        elif exclude_owner and not disabled and text and not text.startswith("#"):
             result[index] = "# Excluded hidden-track medium"
+
+    def legacy_map_owners(text):
+        name = canonical_track_map_name(Path(text.partition(":")[2].strip()).name)
+        return map_owners.get(filename_comparison_key(name, case_sensitive=False), set())
+
+    if hidden and map_owners:
+        legacy_maps, media = [], []
+        explicit_context = False
+
+        def finish_legacy_run():
+            if not explicit_context and len(legacy_maps) == 1:
+                owners = legacy_map_owners(legacy_maps[0])
+                if len(owners) == 1 and owners <= hidden:
+                    for row in media:
+                        result[row] = "# Excluded hidden-track medium"
+            legacy_maps.clear()
+            media.clear()
+
+        for index, (disabled, text) in enumerate(parsed):
+            keyword = text.lower()
+            if contexts[index]:
+                if not explicit_context:
+                    finish_legacy_run()
+                explicit_context = True
+            elif keyword.startswith(_MAP_BOUNDARY):
+                if media or explicit_context or not keyword.startswith("#map:") or (
+                    legacy_maps and not legacy_maps[-1].lower().startswith("#map:")
+                ):
+                    finish_legacy_run()
+                explicit_context = False
+                if not disabled and keyword.startswith(_MAP_BOUNDARY[:3]):
+                    legacy_maps.append(text)
+            elif not disabled and keyword.startswith(("#datum:", "#date:")) and not explicit_context:
+                finish_legacy_run()
+            elif not disabled and text and not text.startswith("#"):
+                media.append(index)
+        finish_legacy_run()
+
     previous_map = None
     excluded_between = False
     for position, index in enumerate(maps):
         end = maps[position + 1] if position + 1 < len(maps) else len(lines)
-        contexts = [parse_track_context(line) for line in lines[index + 1:end] if parse_track_context(line)]
-        if contexts and all(value[0] in hidden for value in contexts):
+        rows = [row for row in range(index + 1, end) if contexts[row]]
+        if rows and all(parsed[row][0] or contexts[row][0] in hidden for row in rows):
             result[index] = "# Excluded hidden stage"
             excluded_between = True
-        elif contexts:
+        elif rows:
             name = lines[index].strip()
             if excluded_between and previous_map == name:
                 result[index] = "# Continued stage after excluded tracks"
             previous_map = name
             excluded_between = False
         else:
+            disabled, text = parsed[index]
+            owners = legacy_map_owners(text)
+            if not disabled and text.lower().startswith(_MAP_BOUNDARY[:3]) and len(owners) == 1 and owners <= hidden:
+                result[index] = "# Excluded hidden track map"
             previous_map = None
             excluded_between = False
+    if result != lines:
+        # Keep the last effective date before each retained display. Preserve
+        # date state across authored directives and keep source row indexes.
+        pending = None
+        for index, (disabled, text) in enumerate(parsed):
+            if not disabled and text.lower().startswith(("#datum:", "#date:")):
+                if pending is not None:
+                    result[pending] = "# Excluded unused date"
+                pending = index
+            elif (not disabled and result[index] == lines[index]
+                  and (text.startswith("#") and not text.startswith("# ") and not contexts[index]
+                       or text and not text.startswith("#"))):
+                pending = None
+        if pending is not None:
+            result[pending] = "# Excluded unused date"
     return result

@@ -17,7 +17,7 @@ class Distribution(str, Enum):
     APP_STORE = "app-store"
 
 
-_EXTERNAL_RUNTIME_TOOLS = frozenset({"exiftool", "mdls", "sips", "security", "ps"})
+_EXTERNAL_RUNTIME_TOOLS = frozenset({"exiftool", "mdls", "sips", "security", "ps", "libreoffice"})
 _EMBEDDED_HELPERS = frozenset({"gpstrackshow", "ffmpeg"})
 
 

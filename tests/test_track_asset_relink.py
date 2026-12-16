@@ -141,6 +141,32 @@ class TrackAssetRelinkTests(unittest.TestCase):
             self.assertTrue(report.skipped)
             self.assertEqual((output / "0001_Stage_trip.png").read_bytes(), b"other")
 
+    def test_existing_unicode_alias_does_not_block_relinking_another_track(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            self._write_asset(output, "0001_Ko\N{COMBINING DIAERESIS}ln_trip", "A", "standard", b"existing")
+            for suffix in (".png", ".json"):
+                actual = output / ("0001_Ko\N{COMBINING DIAERESIS}ln_trip" + suffix)
+                expected = output / ("0001_K\N{LATIN SMALL LETTER O WITH DIAERESIS}ln_trip" + suffix)
+                if not expected.exists():
+                    expected.hardlink_to(actual)
+            self._write_asset(output, "0003_Old_trip", "B", "standard", b"reusable")
+            control = output / "trip.lst"
+            control.write_text("#Map: 0001_K\N{LATIN SMALL LETTER O WITH DIAERESIS}ln_trip.png\n"
+                               "#Map: /elsewhere/0003_Old_trip.png\n"
+                               "#Map: 0003_Old_trip.png\n", encoding="utf-8")
+            tracks = [
+                dict(table_number=1, track_fingerprint="A", track_plot_image_filename="0001_K\N{LATIN SMALL LETTER O WITH DIAERESIS}ln_trip.png"),
+                dict(table_number=2, track_fingerprint="B", track_plot_image_filename="0002_New_trip.png"),
+            ]
+            report = relink_numbered_track_assets(dict(output_dir=output, tracks=tracks), control_files=[control])
+            self.assertEqual(report.current, [tracks[0]["track_plot_image_filename"]])
+            self.assertFalse(report.skipped)
+            self.assertEqual((output / tracks[0]["track_plot_image_filename"]).read_bytes(), b"existing")
+            self.assertEqual((output / tracks[1]["track_plot_image_filename"]).read_bytes(), b"reusable")
+            self.assertIn("#Map: /elsewhere/0003_Old_trip.png\n", control.read_text(encoding="utf-8"))
+            self.assertIn("#Map: 0002_New_trip.png\n", control.read_text(encoding="utf-8"))
+
     def test_reconciles_legacy_geometry_and_provider_alias_without_rendering(self):
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary)

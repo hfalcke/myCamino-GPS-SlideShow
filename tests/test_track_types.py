@@ -16,7 +16,7 @@ from gpx_pdf_summary import SummaryOptions, SummarySnapshot, summary_rows, summa
 from map_overlay import MAP_CONTENT_VERSION, map_uses_dynamic_overlays
 from plot_metadata_utils import write_plot_metadata
 from track_types import (TYPE_LABELS, TYPE_COLORS, alphabetic_suffix, normalize_track_type,
-                         numbering_proposal, report_stage_title, track_color, track_ids)
+                         numbering_proposal, report_stage_title, stage_assignment_proposal, track_color, track_ids)
 from track_symbols import symbol_paths
 from workspace_mutations import MutationKind
 
@@ -36,6 +36,57 @@ def track(number, stage=None, kind=None, hidden=False):
 
 
 class TypeAndStageTests(unittest.TestCase):
+    def test_stage_assignment_previews_unselected_hidden_members_and_keeps_order(self):
+        leaving, old_hidden, joining, new_hidden = (track(2, 4), track(5, 4, hidden=True),
+                                                       track(3, 7), track(1, 7, hidden=True))
+        leaving.set_order_number(None)
+        tracks = [old_hidden, joining, new_hidden, leaving]
+        original = [ET.tostring(item.element) for item in tracks]
+        proposal, before, after = stage_assignment_proposal(tracks, [2], 7)
+        self.assertEqual(proposal.changes, ((2, 7),))
+        self.assertEqual(before, {2: "4b", 5: "4a", 3: "7b", 1: "7a"})
+        self.assertEqual(after, {2: "7c", 5: "4", 3: "7b", 1: "7a"})
+        self.assertEqual([ET.tostring(item.element) for item in tracks], original)
+        self.assertEqual(stage_assignment_proposal(tracks, [1, 3], 7)[0].changes, ())
+        self.assertEqual(stage_assignment_proposal(tracks, [1, 3], 20)[2][3], "20b")
+        for invalid in (0, -1, 1.5, True):
+            with self.assertRaises(ValueError):
+                stage_assignment_proposal(tracks, [2], invalid)
+
+    def test_assign_stage_action_cancel_noop_apply_and_undo(self):
+        moved, other, hidden = track(2, 4), track(1, 4), track(3, 7, hidden=True)
+        selected_hidden = track(6, hidden=True)
+        selected_hidden.set_stage_number(None)
+        controller = SimpleNamespace(
+            tracks=[selected_hidden, moved, other, hidden], selected_nrs=[2, 6],
+            choose_stage_number=Mock(side_effect=[None, 7, 7, 7]),
+            confirm_track_metadata_preview=Mock(side_effect=[False, True]),
+            ensure_track_mutations_available=Mock(return_value=True), metadata_changed=Mock(),
+            set_status=Mock(), undo_stack=[], redo_stack=[],
+            selected_tracks=lambda: [moved, selected_hidden],
+        )
+        controller.metadata_snapshot = lambda items, kind=MutationKind.METADATA: GPXEditorController.metadata_snapshot(controller, items, kind)
+        controller.push_metadata_undo = lambda items: GPXEditorController.push_metadata_undo(controller, items)
+        invoke = GPXEditorController.assignToStage_.callable
+        invoke(controller, None)
+        controller.choose_stage_number.assert_called_once_with(None)
+        invoke(controller, None)
+        self.assertEqual(controller.undo_stack, [])
+        self.assertEqual(moved.stage_number, 4)
+        preview = controller.confirm_track_metadata_preview.call_args.args[-1]
+        self.assertIn("4a → 4: Track 1 [ID only]", preview)
+        self.assertIn("7 → 7b: Track 3 [hidden] [ID only]", preview)
+        invoke(controller, None)
+        self.assertEqual([t.stage_number for t in controller.tracks], [7, 7, 4, 7])
+        controller.metadata_changed.assert_called_once()
+        invoke(controller, None)
+        self.assertEqual(len(controller.undo_stack), 1)
+        inverse = GPXEditorController.restore_metadata(controller, controller.undo_stack[-1])
+        self.assertIsNone(selected_hidden.stage_number)
+        self.assertEqual(moved.stage_number, 4)
+        GPXEditorController.restore_metadata(controller, inverse)
+        self.assertEqual([t.stage_number for t in controller.tracks], [7, 7, 4, 7])
+
     def test_unassigned_and_imported_unknown_remain_unassigned(self):
         item = track(1)
         self.assertEqual(item.track_type, "unassigned")
@@ -100,6 +151,11 @@ class TypeAndStageTests(unittest.TestCase):
                 self.assertIn(("Track Table & Editor", "showTrackTable:"), entries)
                 self.assertNotIn(("Track Table", "showTrackTable:"), entries)
                 self.assertIn(("Invert Selection", "invertTrackSelection:"), entries)
+                if module is cocoa_adventure_map:
+                    self.assertIn(("Diary Export…", "exportPDFSummary:"), entries)
+                    self.assertNotIn(("Export Photos…", "exportPhotos:"), entries)
+                else:
+                    self.assertIn(("Diary Export…", "exportPdf:"), entries)
                 self.assertNotIn(("Clear Track Numbers", "clearTrackNumbers:"), entries)
                 self.assertNotIn(("Clear Stage Numbers", "clearStageNumbers:"), entries)
         self.assertIn("Track Table & Editor", MENU_HELP)
@@ -109,7 +165,7 @@ class TypeAndStageTests(unittest.TestCase):
         before = [ET.tostring(item.element) for item in tracks]
         controller = SimpleNamespace(tracks=tracks, selected_nrs=[9, 6],
             update_selection_field=Mock(), highlight_selected_rows=Mock(),
-            redraw_open_plot_views=Mock(), set_status=Mock())
+            redraw_open_plot_views=Mock(), set_status=Mock(), track_table=Mock(), schedule_track_feedback=Mock())
         controller.set_track_selection = lambda ids: GPXEditorController.set_track_selection(controller, ids)
         GPXEditorController.invertTrackSelection_.callable(controller, None)
         self.assertEqual(controller.selected_nrs, [2])
@@ -137,9 +193,9 @@ class TypeAndStageTests(unittest.TestCase):
         self.assertEqual(semantic_track_fingerprint(item.element), fingerprint)
         self.assertEqual(processing_input_fingerprint(item.element), processing)
         self.assertEqual(track_ids([item]), {4: ""})
-        self.assertEqual(report_stage_title(item, [item]), item.name)
+        self.assertEqual(report_stage_title(item.name, item.stage_number, ""), item.name)
         item.set_track_number_assigned(True)
-        self.assertEqual(report_stage_title(item, [item]), "Track 4: Track 4")
+        self.assertEqual(report_stage_title(item.name, item.stage_number, ""), item.name)
         item.set_stage_number(7)
         self.assertEqual(track_ids([item]), {4: "7"})
 
@@ -341,16 +397,39 @@ class TypeAndStageTests(unittest.TestCase):
             ensure_track_mutations_available=lambda: True,
             track_metadata_options=Mock(return_value=("bike", "selected", False, None)),
             push_metadata_undo=Mock(), metadata_changed=Mock())
+        controller.change_track_type = lambda items, kind: GPXEditorController.change_track_type(controller, items, kind)
         GPXEditorController.setTrackType_.callable(controller, None)
         self.assertEqual([item.track_type for item in tracks], ["bike", "unassigned", "unassigned"])
         controller.push_metadata_undo.assert_called_once_with([tracks[0]])
+        controller.metadata_changed.assert_called_once()
+
+    def test_direct_assignment_preserves_selection_and_uses_one_metadata_edit(self):
+        touched = track(1, kind="horse", hidden=True)
+        untouched = track(2, kind="bike")
+        controller = SimpleNamespace(tracks=[touched, untouched], selected_nrs=[2],
+                                     push_metadata_undo=Mock(), metadata_changed=Mock())
+        GPXEditorController.change_track_type(controller, [touched], "metro")
+        GPXEditorController.change_track_type(controller, [touched], "metro")
+        self.assertEqual((touched.track_type, untouched.track_type), ("metro", "bike"))
+        self.assertEqual(controller.selected_nrs, [2])
+        self.assertTrue(touched.hidden)
+        controller.push_metadata_undo.assert_called_once_with([touched])
+        controller.metadata_changed.assert_called_once()
+
+    def test_explicit_unassigned_replaces_an_unknown_imported_type(self):
+        item = track(1)
+        ET.SubElement(item.element, qname("type")).text = "custom type"
+        controller = SimpleNamespace(push_metadata_undo=Mock(), metadata_changed=Mock())
+        GPXEditorController.change_track_type(controller, [item], "unassigned")
+        self.assertEqual(item.element.findtext(qname("type")), "unassigned")
         controller.metadata_changed.assert_called_once()
 
     def test_select_by_type_replaces_selection_and_can_exclude_hidden(self):
         tracks = [track(1, kind="bike"), track(2, kind="bike", hidden=True), track(3)]
         controller = SimpleNamespace(tracks=tracks, selected_nrs=[3],
             track_metadata_options=Mock(return_value=("bike", "all", False, None)),
-            update_selection_field=Mock(), highlight_selected_rows=Mock(), redraw_open_plot_views=Mock())
+            update_selection_field=Mock(), highlight_selected_rows=Mock(), redraw_open_plot_views=Mock(),
+            track_table=Mock(), schedule_track_feedback=Mock())
         controller.set_track_selection = lambda ids: GPXEditorController.set_track_selection(controller, ids)
         GPXEditorController.selectTracksByType_.callable(controller, None)
         self.assertEqual(controller.selected_nrs, [1])
@@ -418,8 +497,8 @@ class TypeAndStageTests(unittest.TestCase):
         self.assertEqual([row.cells[0] for row in summary_rows(multiple)[:2]], ["3a", "3c"])
         both = SummarySnapshot("Test", rows, SummaryOptions(columns=("stage", "track_id", "name")))
         self.assertEqual(both.options.columns, ("track_id", "name"))
-        self.assertEqual(report_stage_title(tracks[1], [tracks[1]], ids), "Track 3b: Track 2")
-        self.assertEqual(report_stage_title(tracks[2], [tracks[0], tracks[2]], ids), "Track 3c: Track 3")
+        self.assertEqual(report_stage_title(tracks[1].name, 3, ids[2]), "Track 3b: Track 2")
+        self.assertEqual(report_stage_title(tracks[2].name, 3, ids[3]), "Track 3c: Track 3")
 
     def test_marker_sources_and_unassigned_fallback(self):
         from GPSTrackShow import time_lapse_marker_style

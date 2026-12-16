@@ -77,6 +77,7 @@ class PDFProviderWorkflowTests(unittest.TestCase):
             pdf_summary_window=object(), pdf_summary_future=future,
             pdf_summary_export_request=request, pdf_summary_progress='Checking cache',
             pdf_summary_export_button=Mock(), pdf_summary_cancel_button=Mock(),
+            pdf_summary_format_menu=Mock(), pdf_summary_browse_button=Mock(), pdf_summary_path_field=Mock(),
             pdf_summary_status_label=Mock(), confirm_pdf_osm_downloads=Mock(return_value=response),
             start_pdf_summary_export=Mock(), show_pdf_map_settings=Mock(),
         )
@@ -114,16 +115,21 @@ class PDFProviderWorkflowTests(unittest.TestCase):
         controller.start_pdf_summary_export.assert_not_called()
 
     def test_successful_cache_only_job_never_asks_for_permission(self):
-        controller = self.controller()
-        controller.pdf_summary_future = Future()
-        controller.pdf_summary_future.set_result(Path('/tmp/summary.pdf'))
-        controller.pdf_summary_path_field = Mock()
-        controller.pdf_summary_open_button = Mock()
-        controller.pdf_summary_reveal_button = Mock()
-        with patch('GPXEditor.NSWorkspace'):
-            invoke(GPXEditorController.pollPdfSummary_, controller, None)
-        controller.confirm_pdf_osm_downloads.assert_not_called()
-        self.assertEqual(controller.last_pdf_path, Path('/tmp/summary.pdf'))
+        for extension in ("pdf", "docx"):
+            with self.subTest(extension=extension):
+                controller = self.controller()
+                controller.pdf_summary_future = Future()
+                path = Path('/tmp') / f'summary.{extension}'
+                controller.pdf_summary_future.set_result(path)
+                controller.pdf_summary_open_button = Mock()
+                controller.pdf_summary_reveal_button = Mock()
+                with patch('GPXEditor.NSWorkspace') as workspace:
+                    invoke(GPXEditorController.pollPdfSummary_, controller, None)
+                    url = workspace.sharedWorkspace.return_value.openURL_.call_args.args[0]
+                    self.assertEqual(str(url.path()), str(path))
+                controller.confirm_pdf_osm_downloads.assert_not_called()
+                controller.pdf_summary_open_button.setHidden_.assert_called_once_with(False)
+                self.assertEqual(controller.last_report_path, path)
 
     def test_pdf_uses_current_adventure_settings_without_replacing_document(self):
         current = default_parameters()

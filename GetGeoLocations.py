@@ -21,7 +21,8 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from slideshow_stages import ControlSimplification
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -58,9 +59,12 @@ from control_media_inventory import (
     classify_project_media,
     control_media_inventory_path,
     load_control_media_inventory,
+    normalize_media_name,
     write_control_media_inventory,
 )
 from filename_matching import FilenameIndex, filename_comparison_key, unique_filename_mapping
+from map_provider_utils import DEFAULT_TILE_CACHE_DIR, TileRequestCancelled
+from map_tile_cache import cache_job
 from gpx_tracks_table import (
     media_coordinates_fingerprint,
     media_map_metadata_matches_coordinates,
@@ -139,6 +143,10 @@ EXIFTOOL_BATCH_SIZE = 96
 
 class ProcessingCancelled(Exception):
     """Raised when an in-process run is cancelled."""
+
+
+class ControlFileUpdateConflict(RuntimeError):
+    """The reviewed control file changed before publication."""
 
 def detect_local_timezone() -> Optional[object]:
     """Return the local timezone with historical DST rules when possible."""
@@ -409,6 +417,9 @@ class ControlFileUpdatePlan:
 
     media: MediaUpdatePlan
     track_maps: TrackMapReferenceUpdatePlan
+    update_track_maps: bool = True
+    redundant_date_rows: tuple[tuple[int, str], ...] = ()
+    simplification: Optional[ControlSimplification] = None
 
 
 @dataclass
@@ -438,6 +449,7 @@ class ControlFileUpdateResult:
     map_entries_replaced: int = 0
     map_entries_removed: int = 0
     map_entries_reordered: int = 0
+    date_rows_removed: int = 0
 
 
 @dataclass
@@ -3646,6 +3658,7 @@ def stage_summary_rows(summary):
              "track_plot_image_filename": track.track_plot_image_filename,
              "start_time": track.start_time.isoformat() if track.start_time else None,
              "end_time": track.end_time.isoformat() if track.end_time else None,
+             "has_absolute_time": track.has_absolute_time,
              "length_km": float(track.summary_row.get("length_km", track.length_km) or 0),
              "track_data_sidecar": str(track.summary_row.get("track_data_sidecar") or ""),
              "track_fingerprint": track.track_fingerprint,
@@ -3958,6 +3971,7 @@ def media_map_output_filename(canonical_filename: str, map_layout: str) -> str:
     return canonical_filename
 
 
+@cache_job(lambda: DEFAULT_TILE_CACHE_DIR)
 def render_media_map_specs(
     specs: list[dict[str, Any]],
     sorted_output_path: Path,
@@ -3994,11 +4008,13 @@ def render_media_map_specs(
             "only_missing_or_stale",
             "requested_filenames",
             "include_hidden_tracks",
+            "render_cancel_event",
+            "render_wait_callback",
         }
     }
     requested_filenames = options.get("requested_filenames")
     requested = (
-        {str(name).casefold() for name in requested_filenames}
+        {filename_comparison_key(name, case_sensitive=False) for name in requested_filenames}
         if requested_filenames is not None
         else None
     )
@@ -4011,7 +4027,7 @@ def render_media_map_specs(
         for map_layout in map_layouts:
             check_cancelled()
             output_name = media_map_output_filename(spec["filename"], map_layout)
-            if requested is not None and output_name.casefold() not in requested:
+            if requested is not None and filename_comparison_key(output_name, case_sensitive=False) not in requested:
                 continue
             output_path = output_dir / output_name
             layout_options = dict(render_options)
@@ -4035,14 +4051,28 @@ def render_media_map_specs(
                 file=output_writer,
             )
             try:
-                render_media_location_map(
-                    spec["coordinates"],
-                    spec["date"],
-                    output_path,
-                    media_points=spec.get("media_points"),
-                    stage_name=spec.get("stage_name", ""),
-                    **layout_options,
-                )
+                from plot_rendering import PLOT_RENDER_LOCK
+                cancel = options.get("render_cancel_event")
+                wait = options.get("render_wait_callback")
+                acquired = PLOT_RENDER_LOCK.acquire(blocking=False)
+                if not acquired and wait:
+                    wait()
+                while not acquired:
+                    check_cancelled(cancel)
+                    acquired = PLOT_RENDER_LOCK.acquire(timeout=.1)
+                try:
+                    check_cancelled(cancel)
+                    render_media_location_map(
+                        spec["coordinates"], spec["date"], output_path,
+                        media_points=spec.get("media_points"), stage_name=spec.get("stage_name", ""),
+                        **({"cancel_event": cancel} if cancel is not None else {}), **layout_options,
+                    )
+                finally:
+                    PLOT_RENDER_LOCK.release()
+            except TileRequestCancelled as exc:
+                raise ProcessingCancelled("Aborted.") from exc
+            except ProcessingCancelled:
+                raise
             except Exception as exc:
                 if failures is None:
                     raise
@@ -4176,8 +4206,8 @@ def create_media_overview_for_records(
     filename_base = str(options.get("filename_base") or sorted_output_path.stem.removesuffix("-sorted"))
     output_name = f"{filename_base}.png"
     requested_filenames = options.get("requested_filenames")
-    if requested_filenames is not None and output_name.casefold() not in {
-        str(name).casefold() for name in requested_filenames
+    if requested_filenames is not None and filename_comparison_key(output_name, case_sensitive=False) not in {
+        filename_comparison_key(name, case_sensitive=False) for name in requested_filenames
     }:
         return output_name
     if options.get("skip_rendering") or options.get("map_failures"):
@@ -4207,6 +4237,7 @@ def create_media_overview_for_records(
         background_color=str(options.get("background_color", "black")),
         title_color=str(options.get("title_color", "white")),
         map_provider=str(options.get("map_provider", "osm")),
+        geoapify_style=str(options.get("geoapify_style", "osm-bright")),
         map_credential_id=str(options.get("map_credential_id", "default")),
         custom_map_url=str(options.get("custom_map_url", "")),
         custom_map_attribution=str(options.get("custom_map_attribution", "")),
@@ -4291,20 +4322,11 @@ def build_project_map_plan(
         overview_name = f"{filename_base}.png"
     stage_specs = []
     if tracks_summary is not None and tracks_summary.stage_plan_version:
-        from slideshow_stages import build_stage_groups, stage_statistics, track_identity
-        groups = build_stage_groups(stage_summary_rows(tracks_summary), Path(overview_name or "adventure.png").stem)
-        attached = {}
-        for section in sections:
-            context = None
-            for event in section.get("events", []):
-                if event["kind"] == "track":
-                    context = event
-                elif context and context["relation"] != "route":
-                    record = event["record"]
-                    if record.latitude is not None and record.longitude is not None:
-                        attached.setdefault(context["internal_id"], []).append({
-                            "lat": record.latitude, "lon": record.longitude,
-                            "source_name": control_record_filename(record)})
+        from slideshow_stages import attached_media_points, build_stage_groups, stage_statistics, track_identity
+        rows = stage_summary_rows(tracks_summary)
+        groups = build_stage_groups(rows, Path(overview_name or "adventure.png").stem)
+        authored = project_control_plan_text(ProjectMapPlan([], sections, [], overview_name, [], tracks_summary))
+        attached = attached_media_points(authored.splitlines(), rows)
         include_hidden = bool((media_map_options or {}).get("include_hidden_tracks", False))
         for group in groups:
             members = [row for row in group.members if include_hidden or not row.get("hidden")]
@@ -4391,6 +4413,44 @@ def map_covers_attached_media(metadata, points):
         return False
 
 
+def stage_background_covers_members(metadata, members):
+    extent = metadata.get("extent_mercator")
+    if not isinstance(extent, dict) or not members:
+        return False
+    try:
+        return all(
+            extent["min_x"] - 1e-6 <= row["track_extent_mercator"]["min_x"]
+            <= row["track_extent_mercator"]["max_x"] <= extent["max_x"] + 1e-6
+            and extent["min_y"] - 1e-6 <= row["track_extent_mercator"]["min_y"]
+            <= row["track_extent_mercator"]["max_y"] <= extent["max_y"] + 1e-6
+            for row in members
+        )
+    except (KeyError, TypeError):
+        return False
+
+
+def stage_map_background_is_current(metadata, all_members, members, points):
+    """Validate the same stage dependencies in preparation and playback."""
+    from map_overlay import map_uses_dynamic_overlays
+    from slideshow_stages import track_identity
+
+    if not map_uses_dynamic_overlays(metadata) or not metadata.get("stage_plan_version"):
+        return False
+    saved = {track_identity(row): row for row in metadata.get("stage_members", ())}
+    included = set(metadata.get("stage_included_member_ids", ()))
+    current = {track_identity(row): row for row in all_members}
+    required = {track_identity(row) for row in members}
+    added = required - included
+    return bool(
+        saved and included and set(saved) == set(current) and (included | required) <= set(current)
+        and all(current[identity].get("track_geometry_fingerprint")
+                and saved[identity].get("track_geometry_fingerprint") == current[identity]["track_geometry_fingerprint"]
+                for identity in included | required)
+        and (not added or stage_background_covers_members(metadata, [current[identity] for identity in added]))
+        and map_covers_attached_media(metadata, points)
+    )
+
+
 def project_map_spec_is_current(metadata, spec, layout, parameters=None):
     """One freshness check for stage groups and date-only media maps."""
     if spec.get("map_plan_kind") == "stage":
@@ -4427,6 +4487,7 @@ def stage_render_tracks(spec, output_dir):
     return result
 
 
+@cache_job(lambda: DEFAULT_TILE_CACHE_DIR)
 def render_stage_map_specs(specs, sorted_output_path, options, output_writer=None):
     if not options or options.get("skip_rendering") or not specs:
         return []
@@ -4436,7 +4497,7 @@ def render_stage_map_specs(specs, sorted_output_path, options, output_writer=Non
     directory = Path(options.get("output_dir") or (sorted_output_path.parent / "trackimages"))
     directory.mkdir(parents=True, exist_ok=True)
     requested = options.get("requested_filenames")
-    requested = {str(name).casefold() for name in requested} if requested is not None else None
+    requested = {filename_comparison_key(name, case_sensitive=False) for name in requested} if requested is not None else None
     layouts = options.get("map_layouts", ("standard", "time-lapse"))
     rendered = []
     for spec in specs:
@@ -4444,36 +4505,41 @@ def render_stage_map_specs(specs, sorted_output_path, options, output_writer=Non
         for layout in layouts:
             check_cancelled()
             name = media_map_output_filename(spec["filename"], layout)
-            if requested is not None and name.casefold() not in requested:
+            if requested is not None and filename_comparison_key(name, case_sensitive=False) not in requested:
                 continue
             image = directory / name
             try:
                 metadata = read_json_data(image.with_suffix(".json")) if image.is_file() else None
             except (OSError, ValueError):
                 metadata = None
-            signature = stage_map_spec_signature(spec, metadata)
             parameters = options.get("adventure_render_parameters_by_layout", {}).get(layout)
-            current = (map_uses_dynamic_overlays(metadata)
-                       and metadata.get("stage_geometry_signature") == signature
-                       and (not parameters or map_render_signature_matches(metadata, parameters)))
+            current = (stage_map_background_is_current(metadata, spec["all_members"], spec["members"], spec["extent_media"])
+                       and (options.get("playback_repair") or not parameters
+                            or map_render_signature_matches(metadata, parameters)))
             # Existing singleton maps are valid backgrounds; annotate them in
             # place unless attached GPS positions require a new bounded extent.
-            if (not current and map_uses_dynamic_overlays(metadata) and len(spec["members"]) == 1
+            if (not current and map_uses_dynamic_overlays(metadata) and not metadata.get("stage_plan_version")
+                    and len(spec["all_members"]) == 1
                     and metadata.get("track_geometry_fingerprint") == spec["members"][0].get("track_geometry_fingerprint")
-                    and (not parameters or map_render_signature_matches(metadata, parameters))):
-                from slideshow_stages import bounded_media_extent
-                from gpx_tracks_table import lonlat_to_web_mercator
+                    and (options.get("playback_repair") or not parameters
+                         or map_render_signature_matches(metadata, parameters))):
                 bounds = metadata.get("route_only_extent_mercator", metadata.get("extent_mercator"))
                 if isinstance(bounds, dict):
-                    base = tuple(bounds[key] for key in ("min_x", "max_x", "min_y", "max_y"))
-                    fitted, _accepted = bounded_media_extent(base, [lonlat_to_web_mercator(point["lon"], point["lat"])
-                                                                  for point in spec["extent_media"]])
-                    current_bounds = metadata.get("extent_mercator", {})
-                    current = fitted == tuple(current_bounds.get(key) for key in ("min_x", "max_x", "min_y", "max_y"))
+                    current = map_covers_attached_media(metadata, spec["extent_media"])
                     if current:
                         metadata = {**metadata, "route_only_extent_mercator": bounds}
             try:
+                if current and set(metadata.get("stage_included_member_ids", ())) != {
+                    row["internal_id"] for row in spec["members"]
+                }:
+                    from map_overlay import json_overlay_geometry
+                    loaded = loaded if loaded is not None else stage_render_tracks(spec, directory)
+                    metadata = {**metadata, "overlay_geometry": json_overlay_geometry(
+                        (segment for track in loaded for segment in track["segments"]), geometry_kind="gpx_track"
+                    )}
                 if not current:
+                    if options.get("playback_repair") and options.get("map_provider") == "osm":
+                        raise ValueError("This stage needs new tiles. Choose a production provider or prepare the map manually.")
                     loaded = loaded if loaded is not None else stage_render_tracks(spec, directory)
                     print(f"Preparing shared {layout} stage map: {name}", file=output_writer)
                     _zoom, _font, metadata = render_track_plot(
@@ -4483,6 +4549,7 @@ def render_stage_map_specs(specs, sorted_output_path, options, output_writer=Non
                         "white", 0, str(options.get("background_color", "black")),
                         str(options.get("title_color", "white")), [], "", False,
                         map_layout=layout, map_provider=str(options.get("map_provider", "osm")),
+                        geoapify_style=str(options.get("geoapify_style", "osm-bright")),
                         custom_map_url=str(options.get("custom_map_url", "")),
                         custom_map_attribution=str(options.get("custom_map_attribution", "")),
                         maximum_map_zoom=int(options.get("maximum_map_zoom", 19)),
@@ -4500,15 +4567,21 @@ def render_stage_map_specs(specs, sorted_output_path, options, output_writer=Non
                                                    for _ in range(int(row.get("segment_count", 1)))],
                            "overlay_hidden_tracks": [bool(row.get("hidden")) for row in spec["members"]
                                                      for _ in range(int(row.get("segment_count", 1)))],
+                           "overlay_count_tracks": [bool(row.get("count", True)) for row in spec["members"]
+                                                    for _ in range(int(row.get("segment_count", 1)))],
                            "overlay_track_internal_ids": [row["internal_id"] for row in spec["members"]
                                                           for _ in range(int(row.get("segment_count", 1)))]}
-                if parameters:
+                if spec.get("individual_track"):
+                    for key in ("stage_plan_version", "stage_key", "stage_geometry_signature", "stage_members",
+                                "stage_included_member_ids", "stage_statistics"):
+                        updated.pop(key, None)
+                if parameters and (not current or not options.get("playback_repair")):
                     updated["adventure_render_parameters"] = parameters
                 if len(spec["members"]) == 1:
                     member = spec["members"][0]
                     updated.update({key: member.get(key) for key in (
                         "track_geometry_fingerprint", "track_data_fingerprint", "track_fingerprint",
-                        "track_name", "internal_id", "display_track_number", "track_id", "stage_number", "track_type", "hidden")})
+                        "track_name", "internal_id", "display_track_number", "track_id", "stage_number", "track_type", "hidden", "count")})
                     updated["track_number"] = member["internal_id"]
                 if updated != metadata or not current:
                     write_plot_metadata(updated, image.with_suffix(".json"))
@@ -4533,7 +4606,9 @@ def render_stage_overview(plan, sorted_output_path, options, output_writer=None)
     directory = Path(options.get("output_dir") or (sorted_output_path.parent / "trackimages"))
     path = directory / Path(plan.overview_name).name
     requested = options.get("requested_filenames")
-    if requested is not None and path.name.casefold() not in {str(name).casefold() for name in requested}:
+    if requested is not None and filename_comparison_key(path.name, case_sensitive=False) not in {
+        filename_comparison_key(name, case_sensitive=False) for name in requested
+    }:
         return []
     try:
         metadata = read_json_data(path.with_suffix(".json"))
@@ -4545,6 +4620,8 @@ def render_stage_overview(plan, sorted_output_path, options, output_writer=None)
     if not isinstance(extent, dict):
         return []
     points = [point for spec in plan.stage_map_specs for point in spec["extent_media"]]
+    if options.get("playback_repair") and map_covers_attached_media(metadata, points):
+        return []
     base = tuple(extent[key] for key in ("min_x", "max_x", "min_y", "max_y"))
     fitted, _accepted = bounded_media_extent(base, [lonlat_to_web_mercator(point["lon"], point["lat"]) for point in points])
     current = metadata.get("extent_mercator", {})
@@ -4554,6 +4631,8 @@ def render_stage_overview(plan, sorted_output_path, options, output_writer=None)
     rows = stage_summary_rows(plan.tracks_summary)
     spec = {"members": rows}
     try:
+        if options.get("playback_repair") and options.get("map_provider") == "osm":
+            raise ValueError("The overview needs new tiles. Choose a production provider or prepare the map manually.")
         tracks = stage_render_tracks(spec, directory)
         print(f"Preparing Tour Overview including nearby stage media: {path.name}", file=output_writer)
         _zoom, _font, changed = render_track_plot(
@@ -4562,6 +4641,7 @@ def render_stage_overview(plan, sorted_output_path, options, output_writer=None)
             "white", 0, str(options.get("background_color", "black")), str(options.get("title_color", "white")),
             metadata.get("overview_labels", []), metadata.get("header", ""), True,
             map_provider=str(options.get("map_provider", "osm")),
+            geoapify_style=str(options.get("geoapify_style", "osm-bright")),
             custom_map_url=str(options.get("custom_map_url", "")),
             custom_map_attribution=str(options.get("custom_map_attribution", "")),
             maximum_map_zoom=int(options.get("maximum_map_zoom", 19)),
@@ -4586,6 +4666,7 @@ def project_map_plan_from_sidecars(
     media_map_options: Optional[dict[str, Any]] = None,
     infer_gps_from_tracks: bool = True,
     place_equivalence_m: float = DEFAULT_PLACE_GPS_EQUIVALENCE_M,
+    authored_control_text: str | None = None,
 ) -> ProjectMapPlan:
     """Load valid media sidecars and build a map plan without extracting metadata."""
     project = Path(project_dir).expanduser().resolve(strict=False)
@@ -4626,13 +4707,59 @@ def project_map_plan_from_sidecars(
         sort_date_sections_by_tracks,
         media_map_options,
     )
+    if authored_control_text is not None:
+        use_authored_stage_extents(plan, authored_control_text, media_map_options)
+        return plan
     if output.is_file() and plan.stage_map_specs:
         from slideshow_stages import attached_media_points, track_identity
-        authored = attached_media_points(output.read_text(encoding="utf-8").splitlines())
+        authored = attached_media_points(output.read_text(encoding="utf-8").splitlines(),
+                                         stage_summary_rows(plan.tracks_summary))
         for spec in plan.stage_map_specs:
             spec["extent_media"].extend(point for row in spec["members"]
                                         for point in authored.get(track_identity(row), []))
     return plan
+
+
+def use_authored_stage_extents(plan, control_text, options):
+    """Prepare a reviewed playback snapshot, not a freshly classified media list."""
+    from slideshow_stages import attached_media_points, filter_hidden_track_lines, track_identity
+
+    if not getattr(plan, "stage_map_specs", ()):
+        return
+    tracks = stage_summary_rows(plan.tracks_summary)
+    lines = filter_hidden_track_lines(control_text.splitlines(), tracks,
+                                      bool((options or {}).get("include_hidden_tracks")))
+    authored = attached_media_points(lines, tracks)
+    for spec in plan.stage_map_specs:
+        spec["extent_media"] = [point for row in spec["members"] for point in authored.get(track_identity(row), ())]
+
+
+def playback_track_map_specs(plan, control_text, names, options):
+    """Keep authored individual-track maps repairable alongside shared-stage maps."""
+    from slideshow_stages import attached_media_points, filter_hidden_track_lines, stage_key, stage_statistics, track_identity
+
+    if plan.tracks_summary is None:
+        return []
+    rows = stage_summary_rows(plan.tracks_summary)
+    if not rows:
+        return []
+    proposals = {filename_comparison_key(spec["filename"], case_sensitive=False) for spec in plan.stage_map_specs}
+    include_hidden = bool((options or {}).get("include_hidden_tracks"))
+    points = attached_media_points(filter_hidden_track_lines(control_text.splitlines(), rows, include_hidden), rows)
+    result = []
+    for row in rows:
+        filename = row.get("track_plot_image_filename")
+        if not filename or (row.get("hidden") and not include_hidden):
+            continue
+        filename = Path(filename).name
+        key = filename_comparison_key(filename, case_sensitive=False)
+        if key in proposals or not {key, filename_comparison_key(time_lapse_track_map_name(filename),
+                                                                  case_sensitive=False)} & names:
+            continue
+        result.append({"filename": filename, "stage_key": stage_key(row), "members": [row], "all_members": [row],
+                       "statistics": stage_statistics([row]), "extent_media": points.get(track_identity(row), ()),
+                       "individual_track": True})
+    return result
 
 
 def add_media_maps_to_control_entries(
@@ -4795,6 +4922,19 @@ def write_sorted_output(
     atomic_write_text(sorted_output_path, project_control_plan_text(plan))
 
 
+def serialized_member_events(events):
+    """Keep assignment relations in the map plan, not in new control rows."""
+    previous = None
+    for event in events:
+        if event["kind"] == "track":
+            identity = event["internal_id"]
+            if identity != previous:
+                yield {**event, "relation": "route"}
+            previous = identity
+        else:
+            yield event
+
+
 def project_control_plan_text(plan: ProjectMapPlan) -> str:
     """Serialize a prepared project plan without rendering any map images."""
     lines = []
@@ -4817,7 +4957,7 @@ def project_control_plan_text(plan: ProjectMapPlan) -> str:
         lines.extend(f"#{keyword}: {filename}" for keyword, filename in section["maps"])
         if "events" in section:
             from slideshow_stages import track_context_line
-            for event in section["events"]:
+            for event in serialized_member_events(section["events"]):
                 if event["kind"] == "track":
                     lines.append(track_context_line(event["internal_id"], event["relation"]))
                 else:
@@ -4827,7 +4967,7 @@ def project_control_plan_text(plan: ProjectMapPlan) -> str:
                         label = format_german_date(record.photo_datetime) if record.photo_datetime else ""
                         lines.append(f"#Datum: {label}")
                         active_date = record_day
-                    lines.append(sorted_media_output_line(record))
+                    lines.append(sorted_media_output_line(record, seconds=True))
         else:
             lines.extend(sorted_media_output_line(record) for record in section["records"])
     return "\n".join(lines) + ("\n" if lines else "")
@@ -4838,10 +4978,12 @@ def parse_german_date_label(value: str) -> Optional[date]:
     text = str(value or "").strip()
     if "," in text:
         text = text.split(",", 1)[1].strip()
-    try:
-        return datetime.strptime(text, "%d.%m.%Y").date()
-    except ValueError:
-        return None
+    for pattern in ("%d.%m.%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, pattern).date()
+        except ValueError:
+            pass
+    return None
 
 
 def control_record_filename(record: PhotoRecord) -> str:
@@ -4849,9 +4991,9 @@ def control_record_filename(record: PhotoRecord) -> str:
     return str(getattr(record, "control_filename", record.source_filename))
 
 
-def sorted_media_output_line(record: PhotoRecord) -> str:
+def sorted_media_output_line(record: PhotoRecord, *, seconds=False) -> str:
     """Return one media line in sorted-list format."""
-    time_text = record.photo_datetime.strftime("%H:%M") if record.photo_datetime else ""
+    time_text = record.photo_datetime.strftime("%H:%M:%S" if seconds else "%H:%M") if record.photo_datetime else ""
     gps_text = format_gps_text(record.latitude, record.longitude)
     place_text = format_place_text(record.latitude, record.longitude, record.place, record.geocode_requested)
     return f"{control_record_filename(record)} | {time_text} | {gps_text} | {place_text}"
@@ -4870,7 +5012,6 @@ def parse_control_file_entries(lines: list[str]) -> list[dict[str, Any]]:
     """Parse sorted-list lines just enough for non-destructive merging."""
     entries: list[dict[str, Any]] = []
     current_date: Optional[date] = None
-    current_date_label = ""
     current_track = None
     for line in lines:
         stripped = line.strip()
@@ -4889,18 +5030,23 @@ def parse_control_file_entries(lines: list[str]) -> list[dict[str, Any]]:
             keyword, _separator, value = content[1:].partition(":")
             normalized = keyword.strip().lower()
             if normalized in {"datum", "date"}:
-                current_date_label = value.strip()
-                current_date = parse_german_date_label(current_date_label)
-                entry.update({"type": "date", "date": current_date, "date_label": current_date_label})
+                label = value.strip()
+                day = parse_german_date_label(label)
+                if not disabled:
+                    current_date = day
+                entry.update({"type": "date", "date": day, "date_label": label})
             elif normalized == "overviewmap":
                 entry.update({"type": "overview"})
+                current_track = None
             elif normalized == "map":
                 entry.update({"type": "map"})
                 current_track = None
             elif normalized == "mapbefore":
                 entry.update({"type": "map_before", "relation": "before"})
+                current_track = None
             elif normalized == "mapafter":
                 entry.update({"type": "map_after", "relation": "after"})
+                current_track = None
             elif normalized == "mediamap":
                 entry.update({"type": "media_map", "relation": "media"})
                 current_track = None
@@ -4909,8 +5055,7 @@ def parse_control_file_entries(lines: list[str]) -> list[dict[str, Any]]:
                 context = parse_track_context(content)
                 if context:
                     entry.update({"type": "track_context", "internal_id": context[0], "relation": context[1]})
-                    if not disabled:
-                        current_track = context
+                    current_track = context
             elif normalized == "music":
                 entry.update({"type": "music", "name": ""})
             elif normalized == "control":
@@ -4930,12 +5075,41 @@ def parse_control_file_entries(lines: list[str]) -> list[dict[str, Any]]:
                     entry.update({"track_internal_id": current_track[0], "track_relation": current_track[1]})
                 if len(parts) > 1 and current_date is not None:
                     try:
-                        parsed_time = datetime.strptime(parts[1], "%H:%M").time()
+                        parsed_time = datetime.strptime(parts[1], "%H:%M:%S" if parts[1].count(":") == 2 else "%H:%M").time()
                         entry["datetime"] = datetime.combine(current_date, parsed_time).astimezone()
                     except ValueError:
                         pass
         entries.append(entry)
     return entries
+
+
+def redundant_control_date_rows(entries):
+    """Find redundant recognized dates without changing retained row dates."""
+    removed = set()
+    active = pending = None
+    for index, entry in enumerate(entries):
+        if entry.get("type") == "date" and not entry.get("disabled"):
+            label = entry.get("date_label", "")
+            if entry.get("date") is None and label:
+                # Preserve unrecognized authored date formats as barriers.
+                active, pending = None, None
+                continue
+            state = (entry.get("date"), label)
+            if pending is not None:
+                removed.add(pending)
+            pending = index if state != active else None
+            if pending is None:
+                removed.add(index)
+        elif entry.get("type") == "track_context" and not entry.get("disabled"):
+            continue  # Member context by itself does not consume a date.
+        elif pending is not None:
+            row = entries[pending]
+            active = (row.get("date"), row.get("date_label", ""))
+            pending = None
+        if entry.get("type") in {"map", "media_map", "map_before", "map_after", "overview"}:
+            active = None  # Do not erase an authored date at a map boundary.
+    # Keep a final header: the author may be about to add media there.
+    return tuple((index, entries[index]["line"]) for index in sorted(removed))
 
 
 def remove_control_track_map_entries(control_file_path: Path | str, names_to_remove: list[str]) -> int:
@@ -5247,7 +5421,8 @@ def insert_media_entry(
 
 
 def _control_section_ranges(entries: list[dict[str, Any]]) -> list[tuple[int, int]]:
-    headers = [index for index, entry in enumerate(entries) if entry.get("type") == "date"]
+    headers = [index for index, entry in enumerate(entries)
+               if entry.get("type") == "date" and not entry.get("disabled")]
     return [
         (header, headers[index + 1] if index + 1 < len(headers) else len(entries))
         for index, header in enumerate(headers)
@@ -5306,7 +5481,9 @@ def insert_adjacent_media_entry(
     entries: list[dict[str, Any]],
     record: PhotoRecord,
     assignment: AdjacentDayAssignment,
-) -> None:
+    *,
+    existing_section_only: bool = False,
+) -> bool:
     """Insert merged media into a matching or newly created special section."""
     day = record.photo_datetime.date()
     special_type = "map_before" if assignment.relation == "before" else "map_after"
@@ -5320,7 +5497,10 @@ def insert_adjacent_media_entry(
             for entry in entries[header_index + 1 : end_index]
         ):
             _insert_media_in_section(entries, header_index, end_index, record)
-            return
+            return True
+
+    if existing_section_only:
+        return False
 
     target_section = None
     for header_index, end_index in _control_section_ranges(entries):
@@ -5348,66 +5528,41 @@ def insert_adjacent_media_entry(
         },
     ]
     _insert_media_in_section(entries, insert_at, insert_at + 2, record)
+    return True
 
 
-def insert_stage_media_entry(entries, record, summary):
-    """Insert an approved addition without regrouping existing authored rows."""
-    from slideshow_stages import parse_track_context, track_context_line
+def stage_media_context(record, summary):
+    """Return the track and relation assigned by the shared stage classifier."""
     sections = build_track_ordered_sections([record], summary)
-    context = None
     for section in sections:
         previous = None
         for event in section.get("events", []):
             if event["kind"] == "track":
                 previous = (event["internal_id"], event["relation"])
             elif event.get("record") is record:
-                context = previous
-                break
-    matching = [index for index, entry in enumerate(entries)
-                if entry.get("type") == "track_context"
-                and (entry.get("internal_id"), entry.get("relation")) == context]
-    if context and matching:
-        start = matching[0]
-        end = next((index for index in range(start + 1, len(entries))
-                    if entries[index].get("type") in {"track_context", "map", "media_map", "map_before", "map_after"}), len(entries))
-        insert_at = start + 1
-        for index in range(start + 1, end):
-            entry = entries[index]
-            if entry.get("type") == "media":
-                when = entry.get("datetime")
-                if when is not None and record.photo_datetime is not None and when > record.photo_datetime:
-                    break
-                insert_at = index + 1
-        prefix = []
-    elif context:
-        routes = [index for index, entry in enumerate(entries) if entry.get("type") == "track_context"
-                  and entry.get("internal_id") == context[0] and entry.get("relation") == "route"]
-        if routes:
-            if context[1] in {"before", "between", "adjacent_before"}:
-                insert_at = routes[0]
-            else:
-                insert_at = next((index for index in range(routes[0] + 1, len(entries))
-                                  if entries[index].get("type") in {"track_context", "map", "media_map"}), len(entries))
-            prefix = [track_context_line(*context)]
-        else:
-            raise ValueError("The new medium belongs to a track not yet in this control file. Review stage updates first.")
-    else:
-        # A real independent date block, not an accidental continuation of the
-        # preceding track when that date has no usable GPS or clock information.
-        insert_at = len(entries)
-        day = record.photo_datetime.date() if record.photo_datetime else None
-        filename = (media_map_filename(Path(summary.overview_image or "adventure.png").with_suffix(".lst"), day)
-                    if day is not None and record.latitude is not None and record.longitude is not None
-                    else summary.overview_image)
-        prefix = [f"#MediaMap: {Path(filename).name}"] if filename else []
-    day = record.photo_datetime.date() if record.photo_datetime else None
+                return previous
+    return None
+
+
+_MEDIA_OWNERSHIP_BOUNDARIES = {"track_context", "map", "media_map", "map_before", "map_after", "overview"}
+
+
+def _insert_stage_rows(entries, insert_at, day, record, prefix=(), *, context=None, independent=False):
+    preceding = next((entry for entry in reversed(entries[:insert_at])
+                      if entry.get("type") == "date" and not entry.get("disabled")), {})
     label = format_german_date(record.photo_datetime) if record.photo_datetime else ""
-    current_day = entries[insert_at].get("date") if insert_at < len(entries) else (entries[-1].get("date") if entries else None)
-    lines = [*prefix, *([f"#Datum: {label}"] if day != current_day else []), sorted_media_output_line(record)]
-    if insert_at < len(entries) and entries[insert_at].get("date") != day:
-        restore = entries[insert_at].get("date")
-        restore_label = format_german_date(datetime.combine(restore, datetime.min.time())) if restore else ""
-        lines.append(f"#Datum: {restore_label}")
+    date_lines = [f"#Datum: {label}"] if day != preceding.get("date") or (
+        day is None and preceding.get("date_label")) else []
+    lines = [*date_lines, *prefix] if independent else [*prefix, *date_lines]
+    lines.append(sorted_media_output_line(record, seconds=bool(context)))
+    # A following enabled date supplies its own state. Member contexts do not
+    # consume a date, but authored commands, comments and map headers can.
+    following = next((entry for entry in entries[insert_at:]
+                      if entry.get("type") != "track_context" or entry.get("disabled")), None)
+    if date_lines and following is not None and not (
+        following.get("type") == "date" and not following.get("disabled")
+    ):
+        lines.append(f"#Datum: {preceding.get('date_label', '')}".rstrip())
     inserted = parse_control_file_entries(lines)
     for entry in inserted:
         if entry.get("type") != "date" and entry.get("date") is None:
@@ -5419,17 +5574,101 @@ def insert_stage_media_entry(entries, record, summary):
     entries[insert_at:insert_at] = inserted
 
 
+def insert_stage_media_entry(entries, record, summary, *, existing_track_sections_only=False):
+    """Insert an approved addition without regrouping existing authored rows."""
+    from slideshow_stages import track_context_line
+
+    context = stage_media_context(record, summary)
+    day = record.photo_datetime.date() if record.photo_datetime else None
+    matching = [index for index, entry in enumerate(entries)
+                if entry.get("type") == "track_context"
+                and not entry.get("disabled")
+                and (entry.get("internal_id"), entry.get("relation")) == context]
+    if context and not matching:
+        owner = context[0]
+        # A plain member run accepts all its media. Do not reintroduce a
+        # before/after row unless this occurrence still uses explicit relations.
+        block_start = 0
+        for index, entry in enumerate(entries):
+            if entry.get("type") in _MEDIA_OWNERSHIP_BOUNDARIES - {"track_context"}:
+                block_start = index + 1
+            if (entry.get("type") != "track_context" or entry.get("disabled")
+                    or (entry.get("internal_id"), entry.get("relation")) != (owner, "route")):
+                continue
+            end = next((i for i in range(index + 1, len(entries))
+                        if entries[i].get("type") in _MEDIA_OWNERSHIP_BOUNDARIES - {"track_context"}), len(entries))
+            if not any(item.get("type") == "track_context" and item.get("internal_id") == owner
+                       and item.get("relation") != "route" for item in entries[block_start:end]):
+                matching = [index]
+            break
+    if context and matching:
+        start = matching[0]
+        end = next((index for index in range(start + 1, len(entries))
+                    if entries[index].get("type") in _MEDIA_OWNERSHIP_BOUNDARIES), len(entries))
+        insert_at = start + 1
+        for index in range(start + 1, end):
+            entry = entries[index]
+            if (index == insert_at and entry.get("type") == "date" and not entry.get("disabled")
+                    and entry.get("date") == day):
+                insert_at = index + 1
+            if entry.get("type") == "media":
+                when = entry.get("datetime")
+                if when is not None and record.photo_datetime is not None and when > record.photo_datetime:
+                    break
+                insert_at = index + 1
+        prefix = []
+    elif context:
+        routes = [index for index, entry in enumerate(entries) if entry.get("type") == "track_context"
+                  and not entry.get("disabled")
+                  and entry.get("internal_id") == context[0] and entry.get("relation") == "route"]
+        if routes:
+            if context[1] in {"before", "between", "adjacent_before"}:
+                insert_at = routes[0]
+            else:
+                insert_at = next((index for index in range(routes[0] + 1, len(entries))
+                                  if entries[index].get("type") in _MEDIA_OWNERSHIP_BOUNDARIES), len(entries))
+            prefix = [track_context_line(*context)]
+        elif not existing_track_sections_only:
+            raise ValueError("The new medium belongs to a track not yet in this control file. Review stage updates first.")
+        else:
+            return False
+    if not context:
+        owner = None
+        existing = []
+        for index, entry in enumerate(entries):
+            if entry.get("type") in _MEDIA_OWNERSHIP_BOUNDARIES:
+                owner = entry.get("type")
+            elif (owner == "media_map" and entry.get("type") == "media"
+                  and entry.get("date") == day and not entry.get("track_internal_id")):
+                existing.append(index)
+        if existing:
+            insert_at = next((index for index in existing if entries[index].get("datetime") is not None
+                              and record.photo_datetime is not None
+                              and entries[index]["datetime"] > record.photo_datetime), existing[-1] + 1)
+            _insert_stage_rows(entries, insert_at, day, record)
+            return True
+        insert_at = len(entries)
+        filename = (media_map_filename(Path(summary.overview_image or "adventure.png").with_suffix(".lst"), day)
+                    if day is not None and record.latitude is not None and record.longitude is not None
+                    else summary.overview_image)
+        prefix = [f"#MediaMap: {Path(filename).name}"] if filename else []
+    _insert_stage_rows(entries, insert_at, day, record, prefix, context=context, independent=not context)
+    return True
+
+
 def insert_classified_media_entry(
     entries: list[dict[str, Any]],
     record: PhotoRecord,
     tracks_summary: Optional[TracksSummary],
     sort_date_sections_by_tracks: bool,
-) -> None:
+    *,
+    existing_track_sections_only: bool = False,
+) -> Optional[bool]:
     """Insert merged media into an exact, adjacent, or trailing leftover section."""
     if (tracks_summary is not None and tracks_summary.stage_plan_version
             and any(entry.get("type") == "track_context" for entry in entries)):
-        insert_stage_media_entry(entries, record, tracks_summary)
-        return
+        return insert_stage_media_entry(entries, record, tracks_summary,
+                                        existing_track_sections_only=existing_track_sections_only)
     tracks = list(tracks_summary.tracks) if tracks_summary is not None else []
     tracks_in_order = tracks_with_untimed_context(
         tracks,
@@ -5445,24 +5684,27 @@ def insert_classified_media_entry(
         for header_index, end_index in _control_section_ranges(entries):
             if entries[header_index].get("date") != day:
                 continue
-            if any(entry.get("type") == "map" for entry in entries[header_index + 1 : end_index]):
+            if any(entry.get("type") == "map"
+                   and (not existing_track_sections_only or not entry.get("disabled"))
+                   for entry in entries[header_index + 1 : end_index]):
                 _insert_media_in_section(entries, header_index, end_index, record)
                 return
-        insert_at = len(entries)
-        entries[insert_at:insert_at] = [
-            _new_date_entry(day),
-            *[
-                {
-                    "line": f"#Map: {track.track_plot_image_filename}",
-                    "type": "map",
-                    "date": day,
-                    "name": track.track_plot_image_filename,
-                }
-                for track in day_tracks
-            ],
-        ]
-        _insert_media_in_section(entries, insert_at, insert_at + 1 + len(day_tracks), record)
-        return
+        if not existing_track_sections_only:
+            insert_at = len(entries)
+            entries[insert_at:insert_at] = [
+                _new_date_entry(day),
+                *[
+                    {
+                        "line": f"#Map: {track.track_plot_image_filename}",
+                        "type": "map",
+                        "date": day,
+                        "name": track.track_plot_image_filename,
+                    }
+                    for track in day_tracks
+                ],
+            ]
+            _insert_media_in_section(entries, insert_at, insert_at + 1 + len(day_tracks), record)
+            return
 
     # Reuse the complete creation classifier so Merge cannot diverge from the
     # exact-date and adjacent-day passes used for a newly created list.
@@ -5483,16 +5725,9 @@ def insert_classified_media_entry(
             None,
         )
         if matched_track is not None:
-            insert_adjacent_media_entry(
-                entries,
-                record,
-                AdjacentDayAssignment(
-                    "before" if keyword == "MapBefore" else "after",
-                    matched_track,
-                    None,
-                ),
-            )
-            return
+            assignment = AdjacentDayAssignment("before" if keyword == "MapBefore" else "after", matched_track, None)
+            if insert_adjacent_media_entry(entries, record, assignment, existing_section_only=existing_track_sections_only):
+                return
 
     for header_index, end_index in _control_section_ranges(entries):
         if entries[header_index].get("date") != day:
@@ -5676,6 +5911,8 @@ def analyze_stage_control_updates(project, control_path, entries, summary, plan,
         pending_map, current_key = None, None
         for entry in entries:
             if entry.get("type") == "map" and not entry.get("disabled"):
+                if pending_map is not None:
+                    replacement.append(pending_map)
                 pending_map, current_key = entry, None
                 continue
             if entry.get("type") == "track_context" and not entry.get("disabled"):
@@ -5688,6 +5925,10 @@ def analyze_stage_control_updates(project, control_path, entries, summary, plan,
                                         "date": entry.get("date"), "disabled": False})
                     current_key = group.key
                 pending_map = None
+            elif entry.get("type") == "track_context" and pending_map is not None:
+                # Preserve an explicitly disabled member and its authored map.
+                replacement.append(pending_map)
+                pending_map = None
             elif entry.get("type") in {"media_map", "map_before", "map_after"}:
                 if pending_map:
                     replacement.append(pending_map)
@@ -5698,7 +5939,7 @@ def analyze_stage_control_updates(project, control_path, entries, summary, plan,
             replacement.append(pending_map)
         from slideshow_stages import missing_stage_route_insertions, track_context_line
         lines = [entry["line"] for entry in replacement]
-        insertions = missing_stage_route_insertions(lines, stage_summary_rows(summary), include_hidden=include_hidden_tracks)
+        insertions = missing_stage_route_insertions(lines, stage_summary_rows(summary), include_hidden=True)
         if insertions:
             repaired = []
             for index in range(len(lines) + 1):
@@ -5706,10 +5947,52 @@ def analyze_stage_control_updates(project, control_path, entries, summary, plan,
                 if index < len(lines):
                     repaired.append(lines[index])
             replacement = parse_control_file_entries(repaired)
+            lines = repaired
             labels = {track_identity(row): row.get("track_id") or track_identity(row) for group in groups for row in group.members}
             plan.stage_updates.append("Restore route motion for Tracks " + ", ".join(
                 str(labels[identity]) for identities in insertions.values() for identity in identities)
                 + "; retain every authored medium and directive in its existing order.")
+        # A hidden member from an older list may have no block at all. Add a
+        # reviewed block only when no authored context (including disabled
+        # contexts) or legacy map can already claim it.
+        from slideshow_control_format import split_disabled_control_line
+        from slideshow_stages import stage_blocks
+        authored_ids = {context[0] for line in lines if
+                        (context := parse_track_context(split_disabled_control_line(line)[1]))}
+        authored_maps = {_canonical_control_track_map_name(entry["name"]) for entry in entries
+                         if entry.get("type") == "map"}
+        new_blocks = []
+        for block in stage_blocks(groups):
+            members = block.members
+            if not all(row.get("hidden") and track_identity(row) not in authored_ids for row in members):
+                continue
+            names = [block.group.filename, *(row.get("track_plot_image_filename") or "" for row in members)]
+            if any(_canonical_control_track_map_name(name) in authored_maps for name in names if name):
+                continue
+            new_blocks.append(block)
+        if new_blocks:
+            lines = [entry["line"] for entry in replacement]
+            blocks = stage_blocks(groups)
+            for block in new_blocks:
+                later = {track_identity(row) for following in blocks[blocks.index(block) + 1:]
+                         for row in following.members}
+                anchor = next((index for index, line in enumerate(lines)
+                               if (context := parse_track_context(line)) and context[0] in later), None)
+                insert_at = len(lines)
+                if anchor is not None:
+                    header = next((index for index in range(anchor - 1, -1, -1)
+                                   if lines[index].lower().startswith("#map:")), None)
+                    if header is not None:
+                        insert_at = header
+                        while insert_at and lines[insert_at - 1].lower().startswith(("#datum:", "#date:")):
+                            insert_at -= 1
+                # Insert no dates here: the retained date state belongs to
+                # existing rows and the media insertion supplies its own date.
+                lines[insert_at:insert_at] = [f"#Map: {block.group.filename}",
+                                               *(track_context_line(track_identity(row)) for row in block.members)]
+                plan.stage_updates.append("Restore hidden track section: " + ", ".join(
+                    str(row.get("track_name") or track_identity(row)) for row in block.members))
+            replacement = parse_control_file_entries(lines)
     else:
         # Carry directive/comment bundles with their following medium. Duplicate
         # photo rows remain independent authored occurrences, not deduplicated.
@@ -5798,6 +6081,211 @@ def analyze_stage_control_updates(project, control_path, entries, summary, plan,
         plan.summary_current = False
         plan.warning = f"Prepare {len(missing)} required stage/media map asset(s) before applying these reviewed updates."
     return plan
+
+
+def analyze_open_control_simplification(project, control_path, summary_path, gpx_path):
+    """Prepare a read-only review using the same timed data as the player."""
+    from slideshow_stages import (capture_datetime, has_deprecated_track_rows,
+                                  simplify_track_contexts, timestamp)
+
+    def signature(path):
+        stat = path.stat()
+        return stat.st_size, stat.st_mtime_ns
+
+    if not summary_path or not gpx_path:
+        return None
+    try:
+        original_signature = signature(control_path)
+        text = control_path.read_bytes().decode("utf-8")
+        if not has_deprecated_track_rows(line.strip() for line in text.splitlines()):
+            return None
+        dependencies = {gpx_path: signature(gpx_path), summary_path: signature(summary_path)}
+        if dependencies[summary_path][1] < dependencies[gpx_path][1]:
+            return None
+        source = read_json_data(summary_path).get("source_gpx")
+        if not source or Path(source).resolve(strict=False) != gpx_path.resolve(strict=False):
+            return None
+        summary = load_tracks_summary(summary_path, control_path)
+        rows = stage_summary_rows(summary)
+        by_id = dict(zip((row["internal_id"] for row in rows), summary.tracks))
+        timelines = {}
+
+        def timeline_bounds(identity):
+            if identity not in timelines:
+                timelines[identity] = load_timeline_bounds(identity)
+            return timelines[identity]
+
+        def load_timeline_bounds(identity):
+            track = by_id.get(identity)
+            path = track.derived_sidecar_path if track else None
+            if not path:
+                return None
+            try:
+                dependencies[path] = signature(path)
+                payload = read_json_data(path)
+                if (not track.summary_row.get("track_data_fingerprint")
+                        or payload.get("track_data_fingerprint") != track.summary_row["track_data_fingerprint"]):
+                    return None
+                points = [point for point in payload["timed_track_points"]
+                          if point.get("lat") is not None and point.get("lon") is not None
+                          and (point.get("time_iso") or point.get("elapsed_seconds") is not None)]
+                if len(points) >= 2 and points[0].get("has_absolute_time") and points[-1].get("has_absolute_time"):
+                    return timestamp(points[0].get("time_iso")), timestamp(points[-1].get("time_iso"))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                return None
+            return None
+
+        metadata_cache = {}
+
+        def cached_sidecar(path, _media):
+            if path not in metadata_cache:
+                metadata_cache[path] = read_json_data(path) if path.is_file() else None
+            return metadata_cache[path]
+
+        def media_time(name, day, clock, reference):
+            path = (project / Path(name).expanduser()).resolve(strict=False)
+            sidecar = media_sidecar_path(path)
+            if sidecar not in dependencies:
+                try:
+                    dependencies[sidecar] = signature(sidecar)
+                except FileNotFoundError:
+                    dependencies[sidecar] = None
+            return capture_datetime(path, day, clock, reference, read_sidecar=cached_sidecar)
+
+        change = simplify_track_contexts(text, rows, media_time, timeline_bounds)
+        if change is None:
+            change = _review_legacy_relation_maps(
+                project, control_path, text, summary, media_time, timeline_bounds, dependencies, signature)
+        if change is None or original_signature != signature(control_path):
+            return None
+        change = replace(change, dependencies=tuple(dependencies.items()))
+        media = MediaUpdatePlan(project, control_path, summary_path, [], summary, True, original_signature)
+        track_maps = TrackMapReferenceUpdatePlan(stage_updates=list(change.changes), notes=list(change.kept))
+        return ControlFileUpdatePlan(media, track_maps, simplification=change)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def _review_legacy_relation_maps(project, control_path, text, summary, media_time, timeline_bounds,
+                                 dependencies, signature):
+    """Use shared-stage review only when all legacy relations have clear owners."""
+    from slideshow_stages import track_time_bounds, walker_time_position
+
+    if not summary.stage_plan_version:
+        return None
+    entries = parse_control_file_entries(text.splitlines())
+    special = {"map_before", "map_after"}
+    structural = special | {"map", "overview", "media_map", "date", "track_context"}
+    if (not any(row["type"] in special for row in entries)
+            or any(row["disabled"] or row["type"] in {"track_context", "control"} for row in entries)):
+        return None
+    tracks = {
+        _canonical_control_track_map_name(row["track_plot_image_filename"]): row
+        for row in stage_summary_rows(summary)
+        if row.get("track_plot_image_filename")
+    }
+    if len(tracks) != len(summary.tracks):
+        return None
+    normal = {}
+    for index, row in enumerate(entries):
+        if row["type"] == "map":
+            normal.setdefault(_canonical_control_track_map_name(row["name"]), []).append(index)
+    old_media, owner, relation, previous = [], None, None, 0.
+    for index, row in enumerate(entries):
+        if row["type"] in special | {"map", "overview", "media_map"}:
+            owner, relation, previous = None, row.get("relation", "route"), 0.
+            if row["type"] in special | {"map"}:
+                if not _control_map_reference_targets_project(project, row["name"]):
+                    return None
+                owner = tracks.get(_canonical_control_track_map_name(row["name"]))
+                if not owner:
+                    return None
+                if row["type"] in special:
+                    same = normal.get(_canonical_control_track_map_name(row["name"]), ())
+                    if len(same) != 1 or (index < same[0]) != (relation == "before"):
+                        return None
+        if row["type"] == "media":
+            if owner:
+                bounds = timeline_bounds(owner["internal_id"])
+                fields = row["line"].split("|")
+                if (not bounds or not all(bounds) or not track_time_bounds(owner)
+                        or row["date"] is None or len(fields) < 2):
+                    return None
+                when = media_time(row["name"], row["date"].isoformat(), fields[1], bounds[0])
+                position, inferred = walker_time_position(when, bounds)
+                if inferred != relation or position < previous:
+                    return None
+                previous = position
+            old_media.append((row["line"], row["date"], owner["internal_id"] if owner else None, relation if owner else None))
+    legacy = analyze_stage_control_updates(project, control_path, entries, summary, TrackMapReferenceUpdatePlan(),
+                                           include_hidden_tracks=True)
+    if legacy.warning or not legacy.stage_replacement_entries:
+        return None
+    replacement = legacy.stage_replacement_entries
+    normalize = {"adjacent_before": "before", "between": "before", "adjacent_after": "after"}
+    if old_media != [(row["line"], row["date"], row.get("track_internal_id"),
+                      normalize.get(row.get("track_relation"), row.get("track_relation")))
+                     for row in replacement if row["type"] == "media"]:
+        return None
+    # Do not let the structural review drop, reorder or rewrite authored rows.
+    before = [(i, row["line"]) for i, row in enumerate(entries) if row["type"] not in structural]
+    after = [(i, row["line"]) for i, row in enumerate(replacement) if row["type"] not in structural]
+    if [line for _, line in before] != [line for _, line in after]:
+        return None
+    retained = {i: j for (i, _), (j, _) in zip(before, after)}
+    for role in ("map", "overview", "media_map", "date"):
+        old_maps = [(i, row["line"]) for i, row in enumerate(entries) if row["type"] == role]
+        new_maps = [(i, row["line"]) for i, row in enumerate(replacement) if row["type"] == role]
+        # If a replacement map footprint is not identical, leave it to the
+        # manual shared-stage review rather than changing coverage on open.
+        if [line for _, line in old_maps] != [line for _, line in new_maps]:
+            return None
+        retained.update({i: j for (i, _), (j, _) in zip(old_maps, new_maps)})
+    owned_maps = set(normal)
+    new_lines = [row["line"] for row in replacement]
+    from slideshow_stages import attached_media_points, filter_hidden_track_lines
+    rows = stage_summary_rows(summary)
+    if attached_media_points(new_lines, rows):
+        return None  # The legacy special maps did not participate in this coverage plan.
+    # Non-singleton maps would alter which routes are drawn in old playback.
+    from slideshow_stages import build_stage_groups
+    owners = {member["internal_id"]: group for group in build_stage_groups(rows) for member in group.members}
+    if any(identity is not None and len(owners[identity].members) != 1
+           for _, _, identity, _ in old_media):
+        return None
+    from map_overlay import map_uses_dynamic_overlays
+    for row in replacement:
+        if row["type"] not in {"map", "overview", "media_map"}:
+            continue
+        path = project / "trackimages" / row["name"]
+        required = (path, path.with_name(time_lapse_track_map_name(path.name))) if row["type"] == "map" else (path,)
+        for image in required:
+            sidecar = image.with_suffix(".json")
+            dependencies[image] = signature(image)
+            dependencies[sidecar] = signature(sidecar)
+            metadata = read_json_data(sidecar)
+            if not map_uses_dynamic_overlays(metadata):
+                return None
+            if row["type"] == "map":
+                owner = tracks[_canonical_control_track_map_name(row["name"])]
+                if not owner.get("track_geometry_fingerprint"):
+                    return None
+                if metadata.get("stage_plan_version"):
+                    if not stage_map_background_is_current(metadata, [owner], [owner], []):
+                        return None
+                elif metadata.get("track_geometry_fingerprint") != owner["track_geometry_fingerprint"]:
+                    return None
+    for include_hidden in (False, True):
+        old_playback = filter_hidden_track_lines([row["line"] for row in entries], rows, include_hidden)
+        new_playback = filter_hidden_track_lines(new_lines, rows, include_hidden)
+        if any(old_playback[i] != new_playback[j] for i, j in retained.items()):
+            return None
+    changes = [f"Remove legacy row {i + 1}: {row['line']}" for i, row in enumerate(entries)
+               if row["type"] in special and _canonical_control_track_map_name(row["name"]) in owned_maps]
+    changes.extend(f"Add: {row['line']}" for row in replacement if row["type"] == "track_context")
+    notes = ("The shared-stage review folds these legacy before/after maps into their existing track maps.",
+             *legacy.notes)
+    return ControlSimplification(text, "\n".join(new_lines) + "\n", retained, tuple(changes), notes)
 
 
 def analyze_track_map_reference_updates(
@@ -6373,6 +6861,7 @@ def analyze_control_file_updates(
     media_memberships: Optional[dict[str, MediaMembership]] = None,
     media_inventory: Optional[ControlMediaInventory] = None,
     include_hidden_tracks: bool = False,
+    update_track_maps: bool = True,
 ) -> ControlFileUpdatePlan:
     """Analyze Track Map references and selected media from one control snapshot."""
     project = Path(project_dir).expanduser().resolve(strict=False)
@@ -6388,7 +6877,11 @@ def analyze_control_file_updates(
         load_tracks_summary(summary_path, control_path or project)
         if summary_path is not None and summary_path.is_file() else None
     )
-    if media_only:
+    if not update_track_maps:
+        track_plan = TrackMapReferenceUpdatePlan(summary_available=tracks_summary is not None, summary_current=summary_current)
+        track_plan.notes.append("Existing track maps and control references are unchanged. Playback checks its required maps separately.")
+        usable_tracks_summary = None if media_only else tracks_summary
+    elif media_only:
         track_plan = TrackMapReferenceUpdatePlan(
             summary_available=False,
             summary_current=True,
@@ -6427,6 +6920,27 @@ def analyze_control_file_updates(
         media_memberships=media_memberships,
         media_inventory=media_inventory,
     )
+    date_rows = redundant_control_date_rows(entries)
+    if usable_tracks_summary is not None and usable_tracks_summary.stage_plan_version and any(
+        entry.get("type") == "track_context" for entry in entries
+    ):
+        planned = track_plan.stage_replacement_entries or entries
+        eligible = {(entry["internal_id"], entry["relation"]) for entry in planned
+                    if entry.get("type") == "track_context" and not entry.get("disabled")}
+        track_labels = {row["internal_id"]: row for row in stage_summary_rows(usable_tracks_summary)}
+        for item in media_plan.items:
+            if not (item.add_to_control or item.reposition or item.included_count == 0):
+                continue
+            context = stage_media_context(item.new_record, usable_tracks_summary)
+            if context is None:
+                continue
+            owner = track_labels.get(context[0], {})
+            description = " ".join(str(value) for value in (owner.get("track_id"), owner.get("track_name")) if value)
+            if owner.get("hidden"):
+                item.proposed_section += f" ({description or 'Track'}; hidden track)"
+            if context not in eligible and (context[0], "route") not in eligible:
+                item.control_update_pending = True
+                item.control_conflict = f"Missing section for {description or 'track ' + str(context[0])}. Review track sections before adding this media."
     if tracks_summary is not None and track_plan.missing_tracks:
         missing_names = {
             normalize_track_plot_filename_for_match(name)
@@ -6450,7 +6964,7 @@ def analyze_control_file_updates(
                 item.membership_reason = "Strong match to a newly added stage"
                 item.add_to_control = True
                 item.apply_update = True
-    if not media_only and not summary_current:
+    if update_track_maps and not media_only and not summary_current:
         warning = "Maps must be generated or updated before media can be added or repositioned."
         media_plan.warnings.append(warning)
         for item in media_plan.items:
@@ -6458,7 +6972,17 @@ def analyze_control_file_updates(
                 item.reposition = False
                 item.control_update_pending = True
                 item.control_conflict = warning
-    return ControlFileUpdatePlan(media=media_plan, track_maps=track_plan)
+    if usable_tracks_summary is None and any(
+        entry.get("type") == "track_context" for entry in entries
+    ):
+        warning = "Current track data is needed to place new media in this track-ordered control file."
+        media_plan.warnings.append(warning)
+        for item in media_plan.items:
+            if item.add_to_control or item.reposition:
+                item.control_update_pending = True
+                item.control_conflict = warning
+    return ControlFileUpdatePlan(media=media_plan, track_maps=track_plan, update_track_maps=update_track_maps,
+                                 redundant_date_rows=date_rows)
 
 
 def _write_json_atomic(payload: dict[str, Any], destination: Path) -> None:
@@ -6600,6 +7124,9 @@ def commit_media_update_plan(
     cancel_event: Optional[threading.Event] = None,
     _track_map_plan: Optional[TrackMapReferenceUpdatePlan] = None,
     _control_update_result: Optional[ControlFileUpdateResult] = None,
+    _existing_track_sections_only: bool = False,
+    _remove_redundant_dates: bool = False,
+    _simplification=None,
 ) -> MediaUpdateResult:
     """Commit an approved selective update, with the control file replaced last."""
     result = MediaUpdateResult()
@@ -6619,8 +7146,9 @@ def commit_media_update_plan(
         current_stat = plan.control_file.stat()
         current_signature = (int(current_stat.st_size), int(current_stat.st_mtime_ns))
         if plan.control_signature is not None and current_signature != plan.control_signature:
-            raise RuntimeError("The control file changed after analysis; analyze the selected media again.")
-        original_control_text = plan.control_file.read_text(encoding="utf-8")
+            raise ControlFileUpdateConflict("The control file changed after analysis; review it again.")
+        original_control_text = (plan.control_file.read_bytes().decode("utf-8") if _simplification
+                                 else plan.control_file.read_text(encoding="utf-8"))
         control_entries = parse_control_file_entries(original_control_text.splitlines())
     if _track_map_plan is not None and plan.control_file is not None:
         added, replaced_count, removed, reordered = _apply_track_map_reference_updates(
@@ -6635,6 +7163,7 @@ def commit_media_update_plan(
             _control_update_result.map_entries_removed = removed
             _control_update_result.map_entries_reordered = reordered
     affected_dates: set[date] = set()
+    pending_media_names = set()
     geocode_cache: dict[tuple[float, float], tuple[Optional[str], Optional[dict[str, Any]]]] = {}
     known_places: list[KnownPlace] = []
     total = len(selected_items)
@@ -6673,6 +7202,7 @@ def commit_media_update_plan(
             resolve_place_for_record(
                 record, geocode_cache, known_places, place_distance_m, False,
                 geocode_timeout_seconds, geocode_pacing_min_seconds, geocode_pacing_max_seconds,
+                **({"cancel_event": cancel_event} if cancel_event is not None else {}),
             )
             if record.place_updated and is_resolved_place_name(record.place):
                 item.sidecar_write_required = True
@@ -6685,6 +7215,7 @@ def commit_media_update_plan(
             item.staged_payload = build_record_sidecar_payload(record)
 
         if item.control_update_pending and (item.add_to_control or item.reposition):
+            pending_media_names.add(normalize_media_name(item.media_path.name))
             result.control_rows_pending += 1
             continue
         if not control_entries or item.control_conflict and item.included_count > 1:
@@ -6701,16 +7232,27 @@ def commit_media_update_plan(
         ]
         old_day = control_entries[occurrences[0]].get("date") if len(occurrences) == 1 else None
         if not occurrences and item.add_to_control:
-            insert_classified_media_entry(
+            inserted = insert_classified_media_entry(
                 control_entries, record, plan.tracks_summary, plan.sort_date_sections_by_tracks,
+                existing_track_sections_only=_existing_track_sections_only,
             )
+            if inserted is False:
+                pending_media_names.add(normalize_media_name(item.media_path.name))
+                result.control_rows_pending += 1
+                continue
             affected_dates.add(record.photo_datetime.date())
             result.rows_added += 1
         elif len(occurrences) == 1 and item.reposition:
-            control_entries.pop(occurrences[0])
-            insert_classified_media_entry(
+            old_index = occurrences[0]
+            old_entry = control_entries.pop(old_index)
+            inserted = insert_classified_media_entry(
                 control_entries, record, plan.tracks_summary, plan.sort_date_sections_by_tracks,
+                existing_track_sections_only=_existing_track_sections_only,
             )
+            if inserted is False:
+                control_entries.insert(old_index, old_entry)
+                result.control_rows_pending += 1
+                continue
             if isinstance(old_day, date):
                 affected_dates.add(old_day)
             affected_dates.add(record.photo_datetime.date())
@@ -6741,17 +7283,41 @@ def commit_media_update_plan(
     if control_entries and plan.control_file is not None:
         if cancel_event is not None and cancel_event.is_set():
             raise ProcessingCancelled("Aborted.")
+        if _remove_redundant_dates:
+            redundant = redundant_control_date_rows(control_entries)
+            for index, _line in reversed(redundant):
+                del control_entries[index]
+            if _control_update_result is not None:
+                _control_update_result.date_rows_removed = len(redundant)
         if media_map_options is not None and affected_dates:
             map_temp_dir = tempfile.TemporaryDirectory(prefix="mycamino-media-maps-")
             staged_map_options = dict(media_map_options)
             staged_map_options["output_dir"] = map_temp_dir.name
+            staged_map_options["render_cancel_event"] = cancel_event
+            if detail_callback is not None:
+                staged_map_options["render_wait_callback"] = lambda: detail_callback(
+                    "Waiting for the current map or report page to finish rendering...")
+            if progress_callback is not None:
+                progress_callback(total, total + 1, "Preparing required media maps")
             add_media_maps_to_control_entries(
                 control_entries, plan.control_file, staged_map_options, affected_dates=affected_dates,
             )
             result.media_maps_regenerated = len(
                 media_map_specs_from_control_entries(control_entries, affected_dates=affected_dates)
             )
-        candidate_control_text = "\n".join(entry["line"] for entry in control_entries) + "\n"
+        if _simplification:
+            if original_control_text != _simplification.original_text:
+                raise ControlFileUpdateConflict("The control file changed after analysis; review it again.")
+            candidate_control_text = _simplification.replacement_text
+        elif _remove_redundant_dates:
+            skipped = {index for index, _line in redundant}
+            numbered = iter(range(len(control_entries) + len(skipped)))
+            candidate_control_text = "".join(
+                line for line in original_control_text.splitlines(keepends=True)
+                if not line.strip() or next(numbered) not in skipped
+            )
+        else:
+            candidate_control_text = "\n".join(entry["line"] for entry in control_entries) + "\n"
         control_text_for_inventory = candidate_control_text
         if candidate_control_text != original_control_text:
             staged_control_text = candidate_control_text
@@ -6771,6 +7337,9 @@ def commit_media_update_plan(
             staged_inventory_path = control_media_inventory_path(plan.control_file)
             inventory_entries = staged_inventory_payload.get("media", {})
             if isinstance(inventory_entries, dict):
+                for name in pending_media_names & inventory_entries.keys():
+                    if inventory_entries[name]["state"] != "included":
+                        inventory_entries[name]["state"] = "pending"
                 result.inventory_included = sum(
                     1
                     for entry in inventory_entries.values()
@@ -6787,12 +7356,40 @@ def commit_media_update_plan(
             map_temp_dir.cleanup()
         raise ProcessingCancelled("Aborted.")
 
+    def check_control_unchanged():
+        if original_control_text is None:
+            if plan.control_signature is not None:
+                raise ControlFileUpdateConflict("The reviewed control file is no longer available.")
+            return
+        try:
+            stat = plan.control_file.stat()
+            signature = (stat.st_size, stat.st_mtime_ns)
+            current_text = (plan.control_file.read_bytes().decode("utf-8") if _simplification
+                            else plan.control_file.read_text(encoding="utf-8"))
+            unchanged = (plan.control_signature is None or signature == plan.control_signature) and current_text == original_control_text
+        except (OSError, UnicodeError):
+            unchanged = False
+        if not unchanged:
+            raise ControlFileUpdateConflict("The control file changed while preparing updates; review it again.")
+        if _simplification:
+            for path, expected in _simplification.dependencies:
+                try:
+                    stat = path.stat()
+                    current = stat.st_size, stat.st_mtime_ns
+                except FileNotFoundError:
+                    current = None
+                if current != expected:
+                    raise ControlFileUpdateConflict("Track or media timing changed after review.")
+
     backup_dir = plan.project_dir / ".mycamino-control-backups" / (
         f"control-update-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}"
     )
-    backup_dir.mkdir(parents=True, exist_ok=False)
     replaced: list[tuple[Path, Optional[Path]]] = []
+    temp_control = None
     try:
+        check_cancelled(cancel_event)
+        check_control_unchanged()
+        backup_dir.mkdir(parents=True, exist_ok=False)
         for item in selected_items:
             if not item.sidecar_write_required or not (
                 item.update_metadata or item.add_to_control
@@ -6817,10 +7414,19 @@ def commit_media_update_plan(
                     shutil.copy2(destination, backup)
                 replaced.append((destination, backup))
                 os.replace(source, destination)
+        if staged_inventory_payload is not None and staged_inventory_path is not None:
+            check_cancelled(cancel_event)
+            check_control_unchanged()
+            backup = None
+            if staged_inventory_path.exists():
+                backup = backup_dir / staged_inventory_path.name
+                shutil.copy2(staged_inventory_path, backup)
+            replaced.append((staged_inventory_path, backup))
+            write_control_media_inventory(staged_inventory_payload, staged_inventory_path)
         if staged_control_text is not None and plan.control_file is not None:
+            check_control_unchanged()
             backup = backup_dir / plan.control_file.name
             shutil.copy2(plan.control_file, backup)
-            replaced.append((plan.control_file, backup))
             with tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8", prefix=f".{plan.control_file.name}.", suffix=".tmp",
                 dir=plan.control_file.parent, delete=False,
@@ -6829,17 +7435,10 @@ def commit_media_update_plan(
                 handle.write(staged_control_text)
                 handle.flush()
                 os.fsync(handle.fileno())
+            check_cancelled(cancel_event)
+            check_control_unchanged()
             os.replace(temp_control, plan.control_file)
-        if staged_inventory_payload is not None and staged_inventory_path is not None:
-            backup = None
-            if staged_inventory_path.exists():
-                backup = backup_dir / staged_inventory_path.name
-                shutil.copy2(staged_inventory_path, backup)
-            replaced.append((staged_inventory_path, backup))
-            write_control_media_inventory(
-                staged_inventory_payload,
-                staged_inventory_path,
-            )
+            replaced.append((plan.control_file, backup))
     except Exception:
         for destination, backup in reversed(replaced):
             if backup is None:
@@ -6848,6 +7447,8 @@ def commit_media_update_plan(
                 shutil.copy2(backup, destination)
         raise
     finally:
+        if temp_control is not None:
+            temp_control.unlink(missing_ok=True)
         if map_temp_dir is not None:
             map_temp_dir.cleanup()
     if detail_callback is not None:
@@ -6871,14 +7472,28 @@ def commit_media_update_plan(
 
 def commit_control_file_update_plan(
     plan: ControlFileUpdatePlan,
+    *,
+    cleanup_dates_only=False,
     **options,
 ) -> ControlFileUpdateResult:
     """Commit Track Map references and selected media as one transaction."""
     result = ControlFileUpdateResult()
+    if plan.simplification:
+        clean_media = replace(plan.media, items=[], media_inventory=None)
+        options["media_map_options"] = None
+        result.media = commit_media_update_plan(clean_media, _simplification=plan.simplification, **options)
+        return result
+    if cleanup_dates_only:
+        clean_media = replace(plan.media, items=[], media_inventory=None)
+        options["media_map_options"] = None
+        result.media = commit_media_update_plan(clean_media, _control_update_result=result,
+                                               _remove_redundant_dates=True, **options)
+        return result
     result.media = commit_media_update_plan(
         plan.media,
-        _track_map_plan=plan.track_maps,
+        _track_map_plan=plan.track_maps if plan.update_track_maps else None,
         _control_update_result=result,
+        _existing_track_sections_only=not plan.update_track_maps,
         **options,
     )
     return result

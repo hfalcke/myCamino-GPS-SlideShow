@@ -1,0 +1,31 @@
+Export: combine maps, photos, and a diary
+
+Set up the report
+Report title sets the title. Stages selects All Shown, the current Selected Tracks, or Stage Numbers. Enter individual numbers and ranges such as 2, 5-7, 11. Select Tracks opens the Track Editor. Hidden tracks are excluded; shown tracks with Count off still appear but do not contribute to totals or averages.
+
+Output offers fixed-layout PDF and editable Word (.docx), with A4 Portrait or A4 Landscape. English and Deutsch control labels and number and date formats; names and diary text are not translated. Set the destination in Output file or use Browse to choose the filename and folder. myCamino asks before replacing an existing report.
+
+Page numbers adds page numbers. Stage name and number in header repeats the current stage in the header. Adventure name on every page repeats the report title. Remove name prefix strips an exact prefix from report track names without renaming them in the Adventure. The gear opens Diary Export settings. Help opens this guide.
+
+Choose report sections
+New Adventures with tracks start with the summary table, overview map, and individual stage maps and statistics selected, with both elevation profile options enabled. Saved report choices take precedence.
+
+Overview: Summary table includes the track table. Choose its columns: Row, No. (Track ID), Count (contributes to totals), Name, Date, Time, Length, Duration, Sum (running length), Distance (straight-line distance to the anchor), avg (average speed), mov (moving speed), Ascent, Descent, and NPoints (point count). Overview map includes a map of the selected tracks. Overview elevation profile adds the combined profile when available.
+
+Stage maps and statistics: Include an individual page per track. Stage elevation profiles adds elevation profiles; Rotate maps lets individual maps rotate to fit. Stage statistics includes measurements such as length, duration, and elevation gains and losses. Stage information box enables the information box. Include checkpoints adds time markers and breaks. Include checkpoint names and Include checkpoint weather display saved information. Retrieve missing names and Retrieve missing weather allow online lookup of missing values.
+
+Settings > Diary Export > Stage Heading controls the stage number/name and the date/length above the statistics in Word and PDF. All four are shown by default when available. Choose Neither in both groups to omit the heading. These settings do not change the report table, photo or diary chapters, or running page headers.
+
+Photos: Include photos in Control File order within each track. The layout may use fewer photos per page for balance, or exceed Max. photos per page by up to 10% (at least one photo) only if it saves a page. Include photos without an assigned stage adds unmatched photos in separate date sections. The photo count is an estimate before selection and file-readability checks. Include independent date chapters in a track selection keeps separate date-only photo and diary chapters when exporting a subset of tracks.
+
+Diary (Word document): Enter the path to a .docx or use Choose. The circled i explains how to write a diary in Word and prepare headings, dates, Track IDs, and embedded pictures. Review placements before exporting; you can move or skip entries. In a combined report, the diary follows the stage map and precedes separate photo pages. Insert into Existing Word Report adds the diary to a new Word copy without rebuilding maps or photos. This does not work on existing PDFs.
+
+Resolution, maps, and large files
+Photo DPI controls the separate photo pages. Output / profile DPI applies to rasterized PDF content and Word elevation profiles. Map DPI controls embedded map resolution. Higher DPI can increase output size and export time. The gear opens more export settings.
+
+Work offline uses saved maps, usable cached tiles, and saved checkpoint data without requesting online data. If a map is unavailable offline, Resume Online can continue at that map. Refresh Map Snapshots fetches new Geoapify report backgrounds for the selected views without changing existing exports or slideshow maps.
+
+Split large files applies only to Word reports with more than 1,000 selected photos that can be split without dividing a stage. Ask prompts, Always splits eligible reports, and Never writes one file.
+
+Write and open the report
+Export asks for any required confirmations and shows status and progress through preparation, writing, and saving. Cancel Export stops without replacing the previous report. Open opens the completed file. Show in Finder reveals the file or volume folder. Reset Export Options restores the defaults without deleting files. Close dismisses the dialog and cancels any active export. If Word has not refreshed the contents, select Update entire table in Word.

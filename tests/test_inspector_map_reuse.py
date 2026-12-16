@@ -21,6 +21,7 @@ class InspectorMapReuseTests(unittest.TestCase):
             update_selection_field=Mock(), highlight_selected_rows=Mock(),
             existing_plot_view=Mock(return_value=(object(), view)),
             open_plot_window=Mock(return_value=view),
+            refresh_elevation_profile_for_plot_view=Mock(),
         )
         inspector = SimpleNamespace(parent=parent, track=track, owns_plot_window=False)
         invoke(TrackInspectorController.plot_, inspector, None)
@@ -30,6 +31,7 @@ class InspectorMapReuseTests(unittest.TestCase):
         self.assertIs(inspector.plot_view, view)
         self.assertIsNone(old.plot_view)
         self.assertFalse(old.owns_plot_window)
+        parent.refresh_elevation_profile_for_plot_view.assert_called_once_with(view)
 
     def test_reusing_adventure_overview_does_not_make_inspector_own_main_map(self):
         view = SimpleNamespace(inspector=None, setNeedsDisplay_=Mock())
@@ -37,6 +39,7 @@ class InspectorMapReuseTests(unittest.TestCase):
             update_selection_field=Mock(), highlight_selected_rows=Mock(),
             existing_plot_view=Mock(return_value=None), open_plot_window=Mock(return_value=view),
             adventure_workspace_delegate=SimpleNamespace(plot_view=view),
+            refresh_elevation_profile_for_plot_view=Mock(),
         )
         inspector = SimpleNamespace(parent=parent, track=SimpleNamespace(nr=33), owns_plot_window=True)
         invoke(TrackInspectorController.plot_, inspector, None)
@@ -47,6 +50,7 @@ class InspectorMapReuseTests(unittest.TestCase):
         parent = SimpleNamespace(
             update_selection_field=Mock(), highlight_selected_rows=Mock(),
             existing_plot_view=Mock(return_value=None), open_plot_window=Mock(return_value=view),
+            refresh_elevation_profile_for_plot_view=Mock(),
         )
         inspector = SimpleNamespace(parent=parent, track=SimpleNamespace(nr=33), owns_plot_window=False)
         invoke(TrackInspectorController.plot_, inspector, None)

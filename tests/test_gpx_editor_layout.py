@@ -3,15 +3,19 @@ import unittest
 import xml.etree.ElementTree as ET
 import tempfile
 from collections import OrderedDict
+from concurrent.futures import Future
 from pathlib import Path
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from interactive_tile_viewport import visible_tiles, zoomed_extent
+from gpx_point_editing import point_time_source_label, set_point_time_origin
 
 from GPXEditor import (
     EditorTableDataSource,
+    EditorTableView,
+    NSMakeRect,
     GPXEditorController,
     PlotView,
     TRACK_SORT_CRITERIA,
@@ -43,6 +47,7 @@ from GPXEditor import (
     untimed_tracks_requiring_prompt,
     unique_track_copy_name,
     visible_track_count,
+    visibility_totals,
     visible_simplified_polyline_runs,
     write_selected_tracks_gpx,
     stored_track_order_number,
@@ -65,6 +70,44 @@ class FakeDefaults:
 
 
 class InspectorPointSelectionTests(unittest.TestCase):
+    def test_readjust_time_marks_rewritten_waypoints_manual_and_preserves_anchors(self):
+        for direction, expected in (
+            ("forward", ("Recorded", "Manual", "Manual")),
+            ("backward", ("Manual", "Manual", "Recorded")),
+            ("interpolate", ("Recorded", "Manual", "Recorded")),
+        ):
+            with self.subTest(direction=direction):
+                element = ET.Element(qname("trk"))
+                segment = ET.SubElement(element, qname("trkseg"))
+                nodes = []
+                original_times = ("2026-01-01T10:00:00Z", "2026-01-01T10:01:00Z", "2026-01-01T11:00:00Z")
+                for index, value in enumerate(original_times):
+                    point = ET.SubElement(segment, qname("trkpt"), lat=str(50 + index * .01), lon="7")
+                    ET.SubElement(point, qname("time")).text = value
+                    nodes.append(point)
+                set_point_time_origin(nodes[1], "generated", "interpolation")
+                track = TrackRecord(1, element)
+                inspector = SimpleNamespace(
+                    track=track, selected_row_indexes=lambda: [0, 1, 2],
+                    ask_readjust_time_options=lambda: (direction, "fixed", 4.0),
+                    processed_distance_between_rows=lambda *_args: 1.0,
+                    speed_for_segment=lambda *_args: 4.0,
+                    push_undo=Mock(), parent=Mock(), velocity_field=Mock(), reload_rows=Mock(),
+                    refresh_calculated_velocity_rows=Mock(), refresh_after_point_table_change=Mock(),
+                )
+                inspector.sync_track_start_time_from_first_point = lambda: (
+                    TrackInspectorController.sync_track_start_time_from_first_point(inspector)
+                )
+                TrackInspectorController.readjustTime_.callable(inspector, None)
+                self.assertEqual(tuple(point_time_source_label(point) for point in nodes), expected)
+                for index, origin in enumerate(expected):
+                    if origin == "Recorded":
+                        self.assertEqual(nodes[index].findtext(qname("time")), original_times[index])
+                actual = track.points()[1].time
+                self.assertEqual(actual, datetime(2026, 1, 1, 10, {"forward": 15, "backward": 45,
+                                                                 "interpolate": 30}[direction], tzinfo=timezone.utc))
+                inspector.push_undo.assert_called_once()
+
     def test_adventure_fitted_track_view_keeps_selected_track_overlay(self):
         point = object()
         segment = SimpleNamespace(points=[point])
@@ -1014,11 +1057,14 @@ class TrackBatchOrderTests(unittest.TestCase):
         )
 
     def test_visibility_refresh_uses_cached_rows_without_recalculation(self):
+        track = self.make_track(4, "Visible", "one.gpx")
+        track.set_hidden(True)
+        rows = [{"show": "yes", "sum": "8.0"}, {"sum": "8.0"}]
         controller = SimpleNamespace(
-            dirty=False,
-            _rebuild_table_rows_from_cached_metrics=Mock(),
+            dirty=False, tracks=[track], table_rows=rows,
             _reload_visibility_rows=Mock(),
-            set_status=Mock(),
+            status_label=Mock(), visibility_dirty_ids=set(), visibility_totals_job=None,
+            schedule_track_feedback=Mock(),
             track_table=SimpleNamespace(displayIfNeeded=Mock()),
             _notify_workspace_mutation=Mock(),
             redraw_open_plot_views=Mock(),
@@ -1030,11 +1076,49 @@ class TrackBatchOrderTests(unittest.TestCase):
         )
 
         self.assertTrue(controller.dirty)
-        controller._rebuild_table_rows_from_cached_metrics.assert_called_once_with(
-            reload_table=False
-        )
+        self.assertEqual(rows[0], {"show": "no", "count": "yes", "sum": "8.0"})
+        controller._reload_visibility_rows.assert_called_once_with({4}, flags_only=True)
+        controller.schedule_track_feedback.assert_called_once()
+        controller.redraw_open_plot_views.assert_not_called()
         controller.recalculate.assert_not_called()
         controller.track_table.displayIfNeeded.assert_called_once_with()
+
+    def test_visibility_totals_exclude_hidden_and_uncounted_tracks(self):
+        metrics = dict(length_km=8, duration=timedelta(hours=1), speed_kmh=8,
+                       moving_speed_kmh=9, ascent_m=20, descent_m=12, npoints=14)
+        distances, summary = visibility_totals(((False, metrics), (True, metrics), (False, metrics)))
+        self.assertEqual(distances, ["0.0", "8.0", "8.0"])
+        self.assertEqual((summary["row"], summary["sum"], summary["npoints"]), ("1", "8.0", "14"))
+
+    def test_rapid_visibility_changes_discard_old_totals_and_keep_edit_immediate(self):
+        track = self.make_track(4, "Visible", "one.gpx")
+        track.metrics = dict(length_km=8, duration=timedelta(hours=1), speed_kmh=8,
+                            moving_speed_kmh=9, ascent_m=20, descent_m=12, npoints=14)
+        track.metrics_dirty = False
+        rows = [{"show": "yes", "sum": "8.0"}, {"sum": "8.0"}]
+        first, latest = Future(), Future()
+        first.set_running_or_notify_cancel()
+        controller = SimpleNamespace(dirty=False, tracks=[track], table_rows=rows, visibility_dirty_ids=set(),
+            visibility_totals_job=None, status_label=Mock(), track_table=Mock(), selection_refresh_pending=False,
+            selection_detail_pending=False, selection_detail_job=None, editor_close_finalized=False,
+            _reload_visibility_rows=Mock(), schedule_track_feedback=Mock(), _notify_workspace_mutation=Mock(), _finish_visibility_feedback=Mock(),
+            redraw_open_plot_views=Mock(),
+            metrics_cache_executor=SimpleNamespace(submit=Mock(side_effect=[first, latest])))
+        apply = lambda: GPXEditorController.applyDeferredTrackFeedback_.callable(controller, None)
+        track.set_hidden(True)
+        GPXEditorController.mark_visibility_changed(controller, {4}, "Hidden")
+        self.assertEqual(rows[0]["show"], "no")
+        controller.metrics_cache_executor.submit.assert_not_called()
+        apply()
+        track.set_hidden(False)
+        GPXEditorController.mark_visibility_changed(controller, {4}, "Shown")
+        first.set_result((["0.0"], {"sum": "0.0"}))
+        apply()
+        self.assertEqual(rows[0]["show"], "yes")
+        latest.set_result((["8.0"], {"sum": "8.0"}))
+        apply()
+        self.assertEqual(rows[-1]["sum"], "8.0")
+        controller._finish_visibility_feedback.assert_called_once()
 
     def test_show_column_row_selection_never_changes_visibility(self):
         track = self.make_track(1, "Visible", "one.gpx")
@@ -1072,6 +1156,45 @@ class TrackBatchOrderTests(unittest.TestCase):
         )
 
         self.assertTrue(selected)
+
+    def test_type_cell_opens_the_dropdown_without_changing_row_selection(self):
+        track = self.make_track(1, "Visible", "one.gpx")
+        controller = SimpleNamespace(tracks=[track], track_mutations_enabled=True)
+        table = SimpleNamespace(controller=controller, convertPoint_fromView_=Mock(),
+            rowAtPoint_=Mock(return_value=0), columnAtPoint_=Mock(return_value=2),
+            tableColumns=lambda: [None, None, SimpleNamespace(identifier=lambda: "type")],
+            show_track_type_menu=Mock())
+        event = SimpleNamespace(modifierFlags=lambda: 0, locationInWindow=lambda: (3, 5))
+        EditorTableView.mouseDown_.callable(table, event)
+        table.show_track_type_menu.assert_called_once_with(0, 2)
+
+    def test_type_menu_includes_all_choices_and_ignores_a_stale_target(self):
+        from track_types import TYPE_LABELS
+
+        track = self.make_track(1, "Visible", "one.gpx")
+        track.set_track_type("train")
+        controller = SimpleNamespace(tracks=[track], track_mutations_enabled=True, change_track_type=Mock())
+        table = SimpleNamespace(controller=controller, frameOfCellAtColumn_row_=lambda *_: NSMakeRect(5, 6, 90, 20),
+                                window=lambda: SimpleNamespace(makeFirstResponder_=lambda _: True))
+        menu = Mock()
+        with patch("GPXEditor.NSMenu") as menu_class:
+            menu_class.alloc.return_value.initWithTitle_.return_value = menu
+            with patch("GPXEditor.NSMenuItem") as menu_item_class:
+                menu_item_class.alloc.return_value.initWithTitle_action_keyEquivalent_.side_effect = lambda *args: Mock()
+                EditorTableView.show_track_type_menu(table, 0, 2)
+                factory = menu_item_class.alloc.return_value.initWithTitle_action_keyEquivalent_
+                self.assertEqual([call.args[0] for call in factory.call_args_list], list(TYPE_LABELS.values()))
+                current = menu.popUpMenuPositioningItem_atLocation_inView_.call_args.args[0]
+                current.setRepresentedObject_.assert_called_once_with("train")
+                current.setState_.assert_called_once()
+        self.assertIsNone(table.track_type_menu_target)
+        controller.change_track_type.assert_not_called()
+        table.track_type_menu_target = track
+        sender = SimpleNamespace(representedObject=lambda: "metro")
+        EditorTableView.chooseCellTrackType_.callable(table, sender)
+        controller.tracks = [self.make_track(1, "Replacement", "other.gpx")]
+        EditorTableView.chooseCellTrackType_.callable(table, sender)
+        controller.change_track_type.assert_called_once_with([track], "metro")
 
     def test_show_checkbox_is_not_styled_as_a_text_cell(self):
         track = self.make_track(1, "Visible", "one.gpx")

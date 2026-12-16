@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from threading import RLock
 
@@ -10,6 +11,34 @@ import numpy as np
 
 
 _TILE_FETCH_LOCK = RLock()
+
+
+class TileRenderBatch:
+    """Share pixels between overlapping pages in one bounded report batch."""
+    def __init__(self, *, pages=8, byte_limit=64 * 1024**2):
+        self.pages, self.byte_limit = pages, byte_limit
+        self.tiles = OrderedDict()
+        self.bytes = self.count = 0
+
+    def finish_page(self):
+        self.count += 1
+        if self.count >= self.pages:
+            self.tiles.clear()
+            self.bytes = self.count = 0
+
+    def get(self, key):
+        if key in self.tiles:
+            self.tiles.move_to_end(key)
+            return self.tiles[key]
+        return None
+
+    def put(self, key, pixels):
+        if pixels.nbytes > self.byte_limit:
+            return
+        while self.bytes + pixels.nbytes > self.byte_limit:
+            self.bytes -= self.tiles.popitem(last=False)[1].nbytes
+        self.tiles[key] = pixels
+        self.bytes += pixels.nbytes
 
 
 @dataclass
@@ -41,10 +70,11 @@ def _is_http_404(exc: Exception, requests_module) -> bool:
 
 
 @contextmanager
-def tolerate_missing_tiles(contextily_module):
+def tolerate_missing_tiles(contextily_module, *, cache_dir=None, event=None, use_stale_on_error=False,
+                           render_batch=None, on_unstorable=None, force_revalidate=False):
     """Let a Contextily render continue when individual tiles return HTTP 404.
 
-    Successful tiles keep Contextily's normal cache. The blank fallback is not
+    Successful tiles use the shared cache when provided. The blank fallback is not
     cached, so a temporarily unavailable tile can be fetched during a later run.
     """
     tile_module = getattr(contextily_module, "tile", None)
@@ -59,7 +89,29 @@ def tolerate_missing_tiles(contextily_module):
         return
 
     with _TILE_FETCH_LOCK:
-        cached_original_fetch = original_cache(original_fetch)
+        if cache_dir is None:
+            cached_original_fetch = original_cache(original_fetch)
+        else:
+            from map_tile_cache import cache_for, tile_key
+            cache = cache_for(cache_dir)
+
+            def cached_original_fetch(tile_url, _wait, _max_retries, headers):
+                if render_batch is not None:
+                    key = tile_key(tile_url, headers)
+                    if (pixels := render_batch.get(key)) is not None:
+                        if event is not None:
+                            event("shared")
+                        return pixels
+                    pixels, cacheable = cache.fetch(tile_url, headers, requests_module.get, event=event,
+                                                    use_stale_on_error=use_stale_on_error, with_cacheability=True,
+                                                    force_revalidate=force_revalidate)
+                    if cacheable:
+                        render_batch.put(key, pixels)
+                    elif on_unstorable is not None:
+                        on_unstorable()
+                    return pixels
+                return cache.fetch(tile_url, headers, requests_module.get, event=event,
+                                   use_stale_on_error=use_stale_on_error)
 
         def fetch_with_missing_tile_fallback(tile_url, wait, max_retries, headers):
             try:
@@ -68,6 +120,8 @@ def tolerate_missing_tiles(contextily_module):
                 if not _is_http_404(exc, requests_module):
                     raise
                 report.urls.append(str(tile_url))
+                if event is not None:
+                    event("unavailable")
                 return np.zeros((256, 256, 4), dtype=np.uint8)
 
         def cache_with_uncached_fallback(function, *args, **kwargs):

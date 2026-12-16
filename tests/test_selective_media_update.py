@@ -21,6 +21,55 @@ from plot_metadata_utils import (
 
 
 class SelectiveMediaUpdateTests(unittest.TestCase):
+    def test_stage_merge_reuses_date_before_next_header(self):
+        source = [
+            "#Map: stage.png", "#Track: internal_id=18", "#Datum: Montag, 01.06.2020",
+            "first.jpg | 10:00", "#Datum: Samstag, 04.07.2020", "#Map: next.png",
+            "#Track: internal_id=19", "next.jpg | 10:00",
+        ]
+        entries = geo.parse_control_file_entries(source)
+        with patch.object(geo, "stage_media_context", return_value=(18, "route")):
+            for minute in (10, 20, 30):
+                when = datetime(2020, 6, 1, 10, minute).astimezone()
+                record = self._record(self.project / f"photo-{minute}.jpg", when)
+                self.assertTrue(geo.insert_stage_media_entry(entries, record, None))
+        lines = [entry["line"] for entry in entries]
+        self.assertEqual(lines.count(source[2]), 1)
+        self.assertEqual(lines.count(source[4]), 1)
+        self.assertEqual([line for line in lines if line in source], source)
+        self.assertEqual([entry["track_internal_id"] for entry in geo.parse_control_file_entries(lines)
+                          if entry["type"] == "media"], [18, 18, 18, 18, 19])
+
+    def test_known_track_without_context_stays_pending_and_old_row_is_not_relocated(self):
+        entries = geo.parse_control_file_entries(["#Map: stage.png", "#Track: internal_id=17", "other.jpg"])
+        before = list(entries)
+        with patch.object(geo, "stage_media_context", return_value=(18, "route")):
+            record = self._record(self.project / "hidden.jpg", datetime(2020, 6, 1, 10, 20))
+            self.assertFalse(geo.insert_stage_media_entry(entries, record, None, existing_track_sections_only=True))
+        self.assertEqual(entries, before)
+
+    def test_reviewed_date_cleanup_preserves_original_lines_and_makes_no_maps(self):
+        original = ("#Map: stage.png\n#Track: internal_id=18\n#Datum: Montag, 01.06.2020\n"
+                    " first.jpg | 10:00\n\n#Datum: Montag, 01.06.2020\n"
+                    "# Datum note\n#Datum: Samstag, 04.07.2020\n#Track: internal_id=18, after\n"
+                    "#Datum: Montag, 01.06.2020\nsecond.jpg | 14:00\n"
+                    "#Datum: Samstag, 04.07.2020\n#Map: next.png\nnext.jpg | 11:00\n")
+        self.control.write_text(original, encoding="utf-8")
+        plan = geo.analyze_control_file_updates(self.project, [], control_file=self.control,
+                                                tracks_summary_path=None, update_track_maps=False)
+        self.assertEqual(self.control.read_text(encoding="utf-8"), original)
+        self.assertEqual(len(plan.redundant_date_rows), 3)
+        with patch.object(geo, "add_media_maps_to_control_entries", side_effect=AssertionError("unexpected map")):
+            result = geo.commit_control_file_update_plan(plan, cleanup_dates_only=True, media_map_options={})
+        self.assertEqual(result.date_rows_removed, 3)
+        cleaned = self.control.read_text(encoding="utf-8")
+        self.assertIn(" first.jpg | 10:00\n\n# Datum note", cleaned)
+        compare = lambda text: [(entry["line"], entry["date"], entry.get("track_internal_id"))
+                                for entry in geo.parse_control_file_entries(text.splitlines())
+                                if entry["type"] in {"media", "map"}]
+        self.assertEqual(compare(cleaned), compare(original))
+        self.assertIn("#Track: internal_id=18, after", cleaned)
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.project = Path(self.temp_dir.name)
@@ -982,6 +1031,43 @@ class SelectiveMediaUpdateTests(unittest.TestCase):
         result = geo.commit_control_file_update_plan(plan, update_place_names=False)
         self.assertEqual(self.control.read_text(encoding="utf-8"), original)
         self.assertEqual(result.media.control_rows_pending, 1)
+
+    def test_import_adds_media_to_existing_stage_without_repairing_unrelated_maps(self):
+        media = self._media("added.jpeg")
+        self._sidecar(media, datetime(2024, 7, 15, 12, 0))
+        summary = self._track_summary()
+        original = ("#Overviewmap: Trip.png\n"
+                    "#Datum: Montag, 15.07.2024\n"
+                    "#Map: 0001_Current_stage.png\n"
+                    "#Datum: Dienstag, 16.07.2024\n"
+                    "#Map: missing-track.png\n")
+        self.control.write_text(original, encoding="utf-8")
+        with patch.object(geo, "analyze_track_map_reference_updates") as map_analysis, \
+             patch.object(geo, "render_media_location_map") as render:
+            plan = geo.analyze_control_file_updates(self.project, [media], control_file=self.control,
+                tracks_summary_path=summary, actions={media.name: "use_sidecar"},
+                summary_current=False, update_track_maps=False)
+            result = geo.commit_control_file_update_plan(plan, update_place_names=False,
+                media_map_options={"output_dir": self.project / "trackimages"})
+        map_analysis.assert_not_called()
+        render.assert_not_called()
+        self.assertEqual(result.media.rows_added, 1)
+        lines = self.control.read_text(encoding="utf-8").splitlines()
+        self.assertIn("added.jpeg", lines[3])
+        self.assertEqual(lines[:3] + lines[4:], original.splitlines())
+
+    def test_import_does_not_add_missing_route_map_for_an_unlisted_track(self):
+        media = self._media("added.jpeg")
+        self._sidecar(media, datetime(2024, 7, 15, 12, 0))
+        summary = self._track_summary()
+        original = "#Overviewmap: Trip.png\n#Datum: Sonntag, 14.07.2024\n#Map: kept.png\n"
+        self.control.write_text(original, encoding="utf-8")
+        plan = geo.analyze_control_file_updates(self.project, [media], control_file=self.control,
+            tracks_summary_path=summary, actions={media.name: "use_sidecar"}, update_track_maps=False)
+        result = geo.commit_control_file_update_plan(plan, update_place_names=False)
+        self.assertEqual(result.media.rows_added, 1)
+        self.assertTrue(self.control.read_text(encoding="utf-8").startswith(original))
+        self.assertNotIn("#Map: 0001_Current_stage.png", self.control.read_text(encoding="utf-8"))
 
     def test_media_only_update_adds_media_without_track_summary(self):
         media = self._media("media-only.jpeg")

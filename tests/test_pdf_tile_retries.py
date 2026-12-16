@@ -16,7 +16,7 @@ import requests
 from GPXEditor import export_prepared_summary_pdf
 from gpx_pdf_summary import PDFExportCancelled
 from map_provider_utils import (
-    MYCAMINO_USER_AGENT, TileCacheMissError, TileProviderAccessError, TileRequestCancelled,
+    MYCAMINO_USER_AGENT, TileCacheMissError, TileProviderAccessError, TileRequestCancelled, TileTransferPaused,
     _tile_retry_after, configure_contextily_cache, contextily_request_timeout,
 )
 from test_plot_rendering import map_renderer
@@ -41,6 +41,20 @@ class PDFTileRetryTests(unittest.TestCase):
 
     def context(self, get):
         return SimpleNamespace(tile=SimpleNamespace(requests=SimpleNamespace(get=get)))
+
+    def test_pausable_requests_distinguish_temporary_outages_from_access_errors(self):
+        for reply, expected in ((None, TileTransferPaused), (503, TileTransferPaused),
+                                (403, TileProviderAccessError)):
+            with self.subTest(reply=reply):
+                get = (Mock(side_effect=requests.ConnectionError("private-test-key")) if reply is None
+                       else Mock(return_value=response(reply)))
+                cx = self.context(get)
+                with contextily_request_timeout(cx, 12, "geoapify", max_attempts=3,
+                                                wait_for_network=False, pause_on_transfer_failure=True):
+                    with self.assertRaises(expected) as caught:
+                        cx.tile.requests.get(URL)
+                self.assertNotIn("private-test-key", str(caught.exception))
+                self.assertEqual(get.call_count, 1 if reply == 403 else 3)
 
     def test_two_transient_failures_then_success_with_increasing_delays(self):
         get = Mock(side_effect=[requests.ReadTimeout("private-test-key"),

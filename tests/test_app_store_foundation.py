@@ -50,7 +50,7 @@ class AppStoreFoundationTests(unittest.TestCase):
         direct = {"MYCAMINO_DISTRIBUTION": "direct"}
         self.assertEqual(current_distribution(store), Distribution.APP_STORE)
         self.assertEqual(current_distribution(direct), Distribution.DIRECT)
-        for tool in ("exiftool", "mdls", "sips", "security", "ps"):
+        for tool in ("exiftool", "mdls", "sips", "security", "ps", "libreoffice"):
             self.assertFalse(external_runtime_tool_allowed(tool, store))
             self.assertTrue(external_runtime_tool_allowed(tool, direct))
         self.assertTrue(external_runtime_tool_allowed("ffmpeg", store))

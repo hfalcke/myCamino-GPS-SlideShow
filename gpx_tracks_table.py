@@ -39,17 +39,19 @@ from plot_metadata_utils import (
     read_plot_metadata,
 )
 from basemap_tile_utils import tolerate_missing_tiles
+from map_tile_cache import cache_in_use, cache_job, schedule_maintenance
 from map_provider_utils import (
     DEFAULT_TILE_CACHE_DIR,
     TileProviderAccessError,
-    configure_contextily_cache,
+    TileRequestCancelled,
     contextily_provider,
     contextily_request_timeout,
     provider_attribution,
     provider_display_name,
 )
 from map_overlay import MAP_CONTENT_VERSION, json_overlay_geometry
-from track_types import element_track_type, stage_number, alphabetic_suffix, track_number, allocate_track_ids
+from track_types import (element_track_type, stage_number, alphabetic_suffix, track_number, allocate_track_ids,
+                         track_flags, track_contributes)
 from track_timing_utils import timed_points_payload
 from track_map_layout_utils import (
     DEFAULT_GRID_LONG_AXIS,
@@ -499,9 +501,7 @@ def parse_gpx_file(
         track["display_track_number"] = track_number(track_element, source_sequence_number)
         track["track_type"] = element_track_type(track_element)
         track["segment_count"] = len(track.get("segments", []))
-        track["hidden"] = any(node.get("hidden", "").casefold() in {"yes", "true", "1", "hidden"}
-                              for node in track_element.iter()
-                              if node.tag.rsplit("}", 1)[-1] == "mycamino_gpx_editor")
+        track["hidden"], track["count"] = track_flags(track_element)
         track["stage_number"] = stage_number(track_element, track["display_track_number"] or original_sequence_number)
         track["timing_status"] = timing_status_for_track(track_element)
         track["has_absolute_time"] = track["start_time"] is not None
@@ -891,13 +891,14 @@ def build_table_rows(tracks, include_original_sequence=False):
     rows = []
     cumulative_km = 0.0
     for index, track in enumerate(tracks, start=1):
-        cumulative_km += track["length_km"]
+        if track_contributes(track):
+            cumulative_km += track["length_km"]
         distance_text = "N/A" if track["distance_km"] is None else f"{track['distance_km']:.1f}"
         marker = "*" if track.get("is_sort_exception") else ""
         row = [f"{index}.", marker]
         if include_original_sequence:
             number = track.get("display_track_number", track["original_sequence_number"])
-            row.append(f"#{number}" if number is not None else "")
+            row.append(f"Order #{number}" if number is not None else "")
         row.extend(
             [
                 track["name"],
@@ -919,7 +920,8 @@ def build_table_summary_data(gpx_path, tracks, fallback_walking_speed_kmh=3.5, *
     cumulative_km = 0.0
     track_items = []
     for track in tracks:
-        cumulative_km += track["length_km"]
+        if track_contributes(track):
+            cumulative_km += track["length_km"]
         track_items.append(
             {
                 "nr": track["table_number"],
@@ -935,6 +937,7 @@ def build_table_summary_data(gpx_path, tracks, fallback_walking_speed_kmh=3.5, *
                 "track_extent_mercator": track.get("track_extent_mercator"),
                 "track_type": track.get("track_type", "unassigned"),
                 "hidden": bool(track.get("hidden")),
+                "count": bool(track.get("count", True)),
                 "stage_number": track.get("stage_number", track.get("original_sequence_number")),
                 "track_id": track.get("track_id"),
                 "segment_count": track.get("segment_count", len(track.get("segments", []))),
@@ -1012,6 +1015,7 @@ def derived_track_data_payload(track, fallback_walking_speed_kmh=3.5):
         "display_track_number": track.get("display_track_number", track.get("original_sequence_number")),
         "track_type": track.get("track_type", "unassigned"),
         "hidden": bool(track.get("hidden")),
+        "count": bool(track.get("count", True)),
         "stage_number": track.get("stage_number", track.get("original_sequence_number")),
         "track_id": track.get("track_id"),
         "original_sequence_number": track.get("original_sequence_number"),
@@ -1329,6 +1333,7 @@ def basemap_provider(
     custom_attribution="",
     maximum_zoom=19,
     credential_id="default",
+    geoapify_style="osm-bright",
 ):
     """Return the selected basemap provider."""
     selected = "esri" if use_esri else provider
@@ -1339,6 +1344,7 @@ def basemap_provider(
         custom_attribution,
         maximum_zoom,
         credential_id,
+        geoapify_style=geoapify_style,
     )
 
 
@@ -1390,6 +1396,8 @@ def render_track_plot(
     map_cache_only=False,
     defer_install=False,
     extent_media_points=(),
+    cancel_event=None,
+    geoapify_style="osm-bright",
 ):
     """Render a background for an overview, one track, or a shared stage."""
     automatic_overview_labels = overview_label_items == [["AUTOMATIC"]]
@@ -1577,14 +1585,14 @@ def render_track_plot(
     ax.set_ylim(min_y, max_y)
     ax.set_aspect("equal", adjustable="box")
     try:
-        configure_contextily_cache(cx, DEFAULT_TILE_CACHE_DIR)
-        with contextily_request_timeout(
+        with cache_in_use(DEFAULT_TILE_CACHE_DIR), contextily_request_timeout(
             cx,
             map_request_timeout_seconds,
             map_provider,
             cache_only=map_cache_only,
+            cancel_event=cancel_event,
         ):
-            with tolerate_missing_tiles(cx) as missing_tile_report:
+            with tolerate_missing_tiles(cx, cache_dir=DEFAULT_TILE_CACHE_DIR) as missing_tile_report:
                 add_headless_basemap(
                     cx, ax,
                     source=basemap_provider(
@@ -1595,17 +1603,20 @@ def render_track_plot(
                         custom_map_attribution,
                         maximum_map_zoom,
                         map_credential_id,
+                        geoapify_style,
                     ),
                     zoom=effective_zoom,
                 )
-    except TileProviderAccessError:
+    except (TileProviderAccessError, TileRequestCancelled):
         raise
     except Exception as exc:
-        provider_name = provider_display_name("esri" if use_esri else map_provider)
+        provider_name = provider_display_name("esri" if use_esri else map_provider, geoapify_style)
         raise RuntimeError(
             f"Could not download the {provider_name} basemap. "
             "Please check the internet connection or try again later; the map server may have timed out."
         ) from exc
+    finally:
+        schedule_maintenance(DEFAULT_TILE_CACHE_DIR)
     if overview_mode and automatic_overview_labels:
         from map_label_layout import automatic_labels_visible
 
@@ -1654,10 +1665,11 @@ def render_track_plot(
             "max_y": max_y,
         },
         "route_only_extent_mercator": dict(zip(("min_x", "max_x", "min_y", "max_y"), route_only_extent)),
-        "basemap": provider_display_name("esri" if use_esri else map_provider),
+        "basemap": provider_display_name("esri" if use_esri else map_provider, geoapify_style),
         "map_attribution": provider_attribution(
             "esri" if use_esri else map_provider,
             custom_map_attribution,
+            geoapify_style,
         ),
         "effective_zoom": effective_zoom,
         "missing_basemap_tiles": missing_tile_report.count,
@@ -1707,6 +1719,8 @@ def render_track_plot(
     metadata["overlay_track_types"] = [track.get("track_type", "unassigned")
         for track in tracks for _ in (track.get("segments") or [track.get("points", [])])]
     metadata["overlay_hidden_tracks"] = [bool(track.get("hidden"))
+        for track in tracks for _ in (track.get("segments") or [track.get("points", [])])]
+    metadata["overlay_count_tracks"] = [bool(track.get("count", True))
         for track in tracks for _ in (track.get("segments") or [track.get("points", [])])]
     metadata["overlay_track_internal_ids"] = [track.get("internal_id", track.get("original_sequence_number"))
         for track in tracks for _ in (track.get("segments") or [track.get("points", [])])]
@@ -1785,6 +1799,8 @@ def render_media_location_map(
     track_edge_margin_fraction=DEFAULT_TRACK_EDGE_MARGIN_FRACTION,
     adventure_render_parameters=None,
     map_cache_only=False,
+    cancel_event=None,
+    geoapify_style="osm-bright",
 ):
     """Render a date-only map containing all supplied media coordinates."""
     points = [
@@ -1829,10 +1845,12 @@ def render_media_location_map(
         maximum_map_zoom=maximum_map_zoom,
         map_request_timeout_seconds=map_request_timeout_seconds,
         map_credential_id=map_credential_id,
+        geoapify_style=geoapify_style,
         minimum_short_dimension_m=minimum_short_dimension_m,
         media_map_date=media_date,
         media_map_title=stage_name,
         map_cache_only=map_cache_only,
+        cancel_event=cancel_event,
     )
     media_clear_options = metadata.pop("media_clear_box_options", None)
     rich_media_points = list(media_points) if isinstance(media_points, (list, tuple)) else [
@@ -1898,6 +1916,7 @@ def render_media_overview_map(
     map_credential_id="default",
     adventure_render_parameters=None,
     map_cache_only=False,
+    geoapify_style="osm-bright",
 ):
     """Render one shared overview basemap for a media-only Adventure."""
     points = [
@@ -1933,6 +1952,7 @@ def render_media_overview_map(
         maximum_map_zoom=maximum_map_zoom,
         map_request_timeout_seconds=map_request_timeout_seconds,
         map_credential_id=map_credential_id,
+        geoapify_style=geoapify_style,
         map_cache_only=map_cache_only,
     )
     fingerprint = media_overview_fingerprint(points)
@@ -2104,6 +2124,7 @@ def build_argument_parser():
     parser.add_argument("--custom-map-url", default="", help="Custom tile URL containing {z}, {x}, and {y}.")
     parser.add_argument("--custom-map-attribution", default="", help="Attribution for a custom tile provider.")
     parser.add_argument("--map-credential-id", default="default", help="macOS Keychain account name for the provider API key.")
+    parser.add_argument("--geoapify-style", choices=("osm-bright", "osm-carto"), default="osm-bright")
     parser.add_argument("--maximum-map-zoom", type=int, default=19, help="Maximum zoom supported by the provider.")
     parser.add_argument("--map-request-timeout-seconds", type=float, default=12.0, help="Timeout for one tile request.")
     parser.add_argument(
@@ -2476,7 +2497,7 @@ def prepare_run_context(args):
     }
 
 
-def refresh_track_presentation_metadata(context, *, read_metadata=None):
+def refresh_track_presentation_metadata(context, *, read_metadata=None, changed_track_ids=None):
     """Patch only labels/types in current backgrounds; never bless an old format."""
     import json
     from json_storage import atomic_write_json
@@ -2486,7 +2507,9 @@ def refresh_track_presentation_metadata(context, *, read_metadata=None):
     updates = {}
     read = read_metadata or (lambda path: json.loads(path.read_text(encoding="utf-8")))
     for track in context.get("tracks", []):
-        values = {key: track.get(key) for key in ("track_type", "hidden", "stage_number", "track_id", "internal_id", "display_track_number") if key in track}
+        if changed_track_ids is not None and track.get("internal_id") not in changed_track_ids:
+            continue
+        values = {key: track.get(key) for key in ("track_type", "hidden", "count", "stage_number", "track_id", "internal_id", "display_track_number") if key in track}
         if not values:
             continue
         for key in ("track_plot_image_filename", "track_plot_time_lapse_image_filename", "track_data_sidecar"):
@@ -2521,6 +2544,8 @@ def refresh_track_presentation_metadata(context, *, read_metadata=None):
                     changes["overlay_track_types"] = [track["track_type"]] * count
                 if "hidden" in track:
                     changes["overlay_hidden_tracks"] = [bool(track["hidden"])] * count
+                if "count" in track:
+                    changes["overlay_count_tracks"] = [bool(track["count"])] * count
             if any(data.get(field) != value for field, value in changes.items()):
                 # Startup readers retain compact projections; never write one as
                 # the complete sidecar, or geometry and unknown fields are lost.
@@ -2551,18 +2576,20 @@ def refresh_track_presentation_metadata(context, *, read_metadata=None):
             return
         updated = dict(data)
         if all("segment_count" in track or "segments" in track for track in tracks):
-            types, hidden = [], []
+            types, hidden, counted = [], [], []
             for track in tracks:
                 count = int(track.get("segment_count", len(track.get("segments", []))))
                 types.extend([track.get("track_type", "unassigned")] * count)
                 hidden.extend([bool(track.get("hidden"))] * count)
+                counted.extend([bool(track.get("count", True))] * count)
             updated["overlay_track_types"] = types
             updated["overlay_hidden_tracks"] = hidden
+            updated["overlay_count_tracks"] = counted
         rows = data.get("tracks")
         if isinstance(rows, list) and len(rows) == len(tracks):
             # Ordered identity is important when two tracks share geometry.
             updated["tracks"] = [dict(item, **{key: track.get(key)
-                for key in ("track_type", "hidden", "stage_number", "track_id", "internal_id", "display_track_number") if key in track})
+                for key in ("track_type", "hidden", "count", "stage_number", "track_id", "internal_id", "display_track_number") if key in track})
                 if isinstance(item, dict) and item.get("track_geometry_fingerprint") == track.get("track_geometry_fingerprint")
                 else item for item, track in zip(rows, tracks)]
         if updated != data:
@@ -2574,12 +2601,49 @@ def refresh_track_presentation_metadata(context, *, read_metadata=None):
                 if (not isinstance(original, dict) or not map_uses_dynamic_overlays(original)
                         or original.get("source_track_geometry_fingerprints") != fingerprints):
                     return
-                original.update({key: updated[key] for key in ("tracks", "overlay_track_types", "overlay_hidden_tracks")
+                original.update({key: updated[key] for key in ("tracks", "overlay_track_types", "overlay_hidden_tracks", "overlay_count_tracks")
                                  if key in updated})
                 updated = original
             atomic_write_json(path, updated)
 
 
+def refresh_saved_track_flags(summary_path, flags, *, expected_source=None):
+    """Update compact totals and verified sidecar presentation without processing routes."""
+    from json_storage import atomic_write_json
+    from slideshow_stages import stage_statistics
+    import json
+
+    path = Path(summary_path)
+    try:
+        summary = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    rows = summary.get("tracks", [])
+    if not isinstance(rows, list) or not rows or (expected_source is not None
+            and Path(summary.get("source_gpx") or "").resolve() != Path(expected_source).resolve()):
+        return False
+    by_id = {row.get("internal_id"): row for row in rows}
+    if not set(flags) <= by_id.keys():
+        return False
+    distance = 0.0
+    for row in rows:
+        if row.get("internal_id") in flags:
+            row["hidden"], row["count"] = flags[row["internal_id"]]
+        if track_contributes(row):
+            distance += float(row.get("length_km", row.get("laenge_km", 0)) or 0)
+        row["kumulativ_km"] = round(distance, 1)
+    for stage in summary.get("stages", []):
+        stats = stage_statistics([by_id[identity] for identity in stage.get("stage_member_ids", ()) if identity in by_id])
+        stage.update(stats, stage_statistics=stats)
+    suffix = "-summary.json"
+    overview = path.with_name(path.name.removesuffix(suffix) + ".json")
+    refresh_track_presentation_metadata({"tracks": rows, "output_dir": path.parent, "overview_metadata_path": overview},
+                                        changed_track_ids=set(flags))
+    atomic_write_json(path, summary)
+    return True
+
+
+@cache_job(lambda: DEFAULT_TILE_CACHE_DIR)
 def execute_run_context(context, print_table_output=True, write_summary=True):
     """Write tables and plots for a prepared run context."""
     args = context["args"]
@@ -2684,6 +2748,7 @@ def execute_run_context(context, print_table_output=True, write_summary=True):
             maximum_map_zoom=args.maximum_map_zoom,
             map_request_timeout_seconds=args.map_request_timeout_seconds,
             map_credential_id=getattr(args, "map_credential_id", "default"),
+            geoapify_style=getattr(args, "geoapify_style", "osm-bright"),
             map_cache_only=getattr(args, "map_cache_only", False),
         )
         render_parameters = getattr(args, "adventure_overview_render_parameters", None)
@@ -2721,6 +2786,7 @@ def execute_run_context(context, print_table_output=True, write_summary=True):
                         "display_track_number": track.get("display_track_number", track.get("original_sequence_number")),
                         "track_type": track.get("track_type", "unassigned"),
                         "hidden": bool(track.get("hidden")),
+                        "count": bool(track.get("count", True)),
                         "stage_number": track.get("stage_number", track.get("original_sequence_number")),
                         "track_id": track.get("track_id"),
                         "track_name": track["name"],
@@ -2823,6 +2889,7 @@ def execute_run_context(context, print_table_output=True, write_summary=True):
                 args.maximum_map_zoom,
                 args.map_request_timeout_seconds,
                 getattr(args, "map_credential_id", "default"),
+                geoapify_style=getattr(args, "geoapify_style", "osm-bright"),
                 defer_install=not args.nojson,
                 map_cache_only=getattr(args, "map_cache_only", False),
             )
@@ -2846,6 +2913,7 @@ def execute_run_context(context, print_table_output=True, write_summary=True):
                     "track_date": format_date_local(track["time"]),
                     "track_type": track.get("track_type", "unassigned"),
                     "hidden": bool(track.get("hidden")),
+                    "count": bool(track.get("count", True)),
                     "stage_number": track.get("stage_number", track.get("original_sequence_number")),
                     "track_id": track.get("track_id"),
                     "track_start_time": format_datetime_local_seconds(track["start_time"]),
@@ -2946,6 +3014,7 @@ def execute_map_variants_from_context(
     map_layouts=("standard", "time-lapse"),
     render_parameters_by_layout=None,
     progress_callback=None,
+    write_summary=True,
 ):
     """Render paired map variants from one already prepared GPX context."""
     layouts = tuple(
@@ -2960,18 +3029,15 @@ def execute_map_variants_from_context(
         if any(int(track["table_number"]) == int(number) for track in context["tracks"])
     ]
     base_args = context["args"]
-    summary_args = argparse.Namespace(**vars(base_args))
-    summary_args.plot_overview = False
-    summary_args.plot_tracks = None
-    summary_context = dict(context)
-    summary_context["args"] = summary_args
-    summary_context["selected_numbers"] = []
-    summary_context["track_plot_paths"] = []
-    execute_run_context(
-        summary_context,
-        print_table_output=False,
-        write_summary=True,
-    )
+    if write_summary:
+        summary_args = argparse.Namespace(**vars(base_args))
+        summary_args.plot_overview = False
+        summary_args.plot_tracks = None
+        summary_context = dict(context)
+        summary_context["args"] = summary_args
+        summary_context["selected_numbers"] = []
+        summary_context["track_plot_paths"] = []
+        execute_run_context(summary_context, print_table_output=False, write_summary=True)
 
     created_paths = []
     completed = 0
@@ -3069,6 +3135,7 @@ def namespace_from_options(gpx_file, **overrides):
         maximum_map_zoom=19,
         map_request_timeout_seconds=12.0,
         map_credential_id="default",
+        geoapify_style="osm-bright",
         zoom=8,
         size=DEFAULT_IMAGE_SIZE,
         fontsize=1.0,

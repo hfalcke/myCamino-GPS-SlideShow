@@ -278,7 +278,7 @@ class SharedPDFSettingsTests(unittest.TestCase):
                 self.assertEqual(result, {key: 'geoapify'})
 
     def test_providers_live_only_in_map_service_and_round_trip(self):
-        pdf = {spec.key for spec in specs_for_section('PDF Export', True)}
+        pdf = {spec.key for spec in specs_for_section('Diary Export', True)}
         service = {spec.key for spec in specs_for_section('Map Service', True)}
         self.assertNotIn('pdf.map_provider', pdf)
         self.assertNotIn('pdf.geoapify_style', pdf)

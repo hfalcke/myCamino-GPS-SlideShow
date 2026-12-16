@@ -175,15 +175,15 @@ def prepare_checkpoint_cache(project_directory, report_sidecar_path=None, *, can
 
 def enrich_checkpoints(markers, index, parameters, sidecar_path, *, cancel=None,
                        progress=lambda _message: None, weather_key="", request_json=None,
-                       resolve_place=None):
+                       resolve_place=None, work_progress=None):
     with _cache_lock(sidecar_path):
         return _enrich_checkpoints(markers, index, parameters, sidecar_path, cancel=cancel,
                                   progress=progress, weather_key=weather_key,
-                                  request_json=request_json, resolve_place=resolve_place)
+                                  request_json=request_json, resolve_place=resolve_place, work_progress=work_progress)
 
 
 def _enrich_checkpoints(markers, index, parameters, sidecar_path, *, cancel,
-                        progress, weather_key, request_json, resolve_place):
+                        progress, weather_key, request_json, resolve_place, work_progress):
     """Reuse within the PDF radius; retrieve gaps only under existing consent.
 
     This runs before acquiring the plotting lock. Media and GPX files are never
@@ -198,7 +198,8 @@ def _enrich_checkpoints(markers, index, parameters, sidecar_path, *, cancel,
         return index.enrich(markers, parameters)
     try:
         return _fill_checkpoints(markers, index, parameters, store, cancel=cancel, progress=progress,
-                                weather_key=weather_key, request_json=request_json, resolve_place=resolve_place)
+                                weather_key=weather_key, request_json=request_json, resolve_place=resolve_place,
+                                work_progress=work_progress)
     finally:
         try:
             store.flush()
@@ -207,7 +208,7 @@ def _enrich_checkpoints(markers, index, parameters, sidecar_path, *, cancel,
 
 
 def _fill_checkpoints(markers, index, parameters, store, *, cancel, progress, weather_key,
-                      request_json, resolve_place):
+                      request_json, resolve_place, work_progress):
     for record in store.records():
         index.add_payload(record)
     reused = index.enrich(markers, parameters)
@@ -227,6 +228,8 @@ def _fill_checkpoints(markers, index, parameters, store, *, cancel, progress, we
             and parameters.get("locations.add_place_names", True)):
         for number, marker in enumerate(markers, 1):
             check_cancelled(cancel)
+            if work_progress:
+                work_progress(number - 1, 2 * len(markers), f"Checking place names: {number} of {len(markers)}")
             current = index.enrich((marker,), parameters)[0]
             if current.place and current.place != coordinate_place(current):
                 continue
@@ -287,10 +290,14 @@ def _fill_checkpoints(markers, index, parameters, store, *, cancel, progress, we
                 minimum_request_interval_seconds=.2 if access == "customer" else 1,
                 wait_for_network=False)
             progress(f"Retrieving weather for {len(missing)} checkpoint(s).")
+            def weather_progress(done, total, _name):
+                if work_progress and total:
+                    work_progress(total + done, 2 * total, f"Checking checkpoint weather ({done}/{total})")
+
             try:
                 enrich_weather_sidecars(payloads, options=options, cancel_event=cancel,
                     request_json=request_json, write_payload=save, detail_callback=progress,
-                    retry_action="export the PDF again")
+                    progress_callback=weather_progress if work_progress else None, retry_action="export the PDF again")
             except WeatherCancelled as exc:
                 raise PDFExportCancelled("PDF checkpoint retrieval was cancelled.") from exc
             except (OSError, ValueError, RuntimeError) as exc:

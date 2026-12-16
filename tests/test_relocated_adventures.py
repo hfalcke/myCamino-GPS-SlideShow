@@ -229,7 +229,7 @@ class AdventureOpenRoutingTests(unittest.TestCase):
             workspace_autosave_timer=None, workspace_autosave_poll_timer=None, workspace_autosave_future=None,
             track_viewports={}, auto_processed_paths=set(), mutation_journal=Mock(), journal=Mock())
         for name in ("_alert", "_flush_workspace_autosave", "_reset_optional_enrichment", "_stop_media_watcher",
-                     "_retire_full_gui", "_prepare_gpx_document_context", "_remember_recent_adventure",
+                     "_retire_full_gui", "_prepare_gpx_document_context", "_remember_recent_adventure", "_reset_startup_map_priority",
                      "_configure_workspace_autosave_timer", "_show_empty_world", "_load_control_rows",
                      "_scan_project_media", "_start_media_watcher", "_mark_adventure_component_changed"):
             setattr(controller, name, Mock())

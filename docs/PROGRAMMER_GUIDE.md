@@ -230,6 +230,12 @@ hooks are absent.
 `GPXEditorController.set_track_selection(...)` publishes map/table selection
 using stable internal IDs, synchronizing highlighted rows and retained views
 without dirty state, metric invalidation, map rendering or viewport changes.
+User selection paints in the table first; cross-window updates coalesce on the
+next run-loop turn. Map highlights can use compact cached geometry while the
+existing GPX worker prepares full detail. Media clusters are reused until the
+viewport or media index changes. Show and Count update their cells and mark the
+document dirty immediately; the totals worker reads a snapshot of cached metrics
+and publishes only to the same table model.
 The workspace selection callback changes the active subject of an already open
 profile, not its window. `PlotView` records a bounded route hit on mouse-down and
 commits track selection only on a short release. Crossing the existing 5-point
@@ -563,7 +569,7 @@ normalization remains independent of the Adventure file-format version.
 ## Adventure Parameter Editor
 
 Track-name prefix removal is presentation-only: `slideshow.remove_name_prefix`
-is in Slide Show/Header, `pdf.remove_name_prefix` in PDF Export. The latter seeds
+is in Slide Show/Header, `pdf.remove_name_prefix` in Diary Export. The latter seeds
 the retained report field, whose custom override is preserved on Settings Apply.
 `track_name_utils.display_track_name` removes one exact, case-sensitive prefix
 after leading whitespace. Slideshow Python uses `track_name_prefix`; the CLI
@@ -587,7 +593,7 @@ unchanged launches retain the existing no-read/no-write cache fast path.
 `ParameterSpec` defines its key, section, label, type, range or choices, inline
 help, unit, and whether it is advanced. `CocoaParameterEditor` generates the
 native controls from this registry and edits a draft until Apply. The main GUI
-shows every section; GPX Editor filters it to GPX Processing, PDF Export, and
+shows every section; GPX Editor filters it to GPX Processing, Diary Export, and
 Map Service.
 
 The registry currently propagates settings to:
@@ -850,6 +856,13 @@ requested from the provider, and changing providers clears the retained store.
 This policy applies equally to world, overview, fitted-track, wheel, pinch, and
 pan transitions and prevents black intermediate frames without distorting or
 stretching the old map.
+
+The viewport probes the shared raster cache on a separate disk worker. Fresh
+entries are read from atomically installed files without waiting on the cleanup
+lease or being decoded and encoded again. Missing, expired, and legacy entries
+go through the normal transfer workers and provider freshness policy. On opening
+an Adventure with tracks, control-file parsing, timing prompts, and media indexing
+wait for the first viewport's tiles, with a short deadline for cold/offline maps.
 
 Tile requests belong to settled viewports, not mouse-interaction flags. Gesture
 previews cancel the pending request timer; gesture completion or an explicit
@@ -1216,7 +1229,7 @@ updates the GPX field, refreshes GPX statistics, regenerates the track summary
 JSON, refreshes Map Generation status, and refreshes the control-file track-map
 sync status.
 
-PDF Summary reuses the active GPX controller, including unsaved edits, without
+Export reuses the active GPX controller, including unsaved edits, without
 raising its editor window. Adventure Map calls that controller directly; the
 hosted Advanced Interface shares it. A standalone Advanced Interface creates a
 hidden controller only when none is available.
@@ -1233,6 +1246,32 @@ map/profile renderer, with progress and cancellation callbacks instead of
 AppKit calls. AppKit polls progress and completion on the main thread; closing
 the panel cancels work and stops its polling timer. Export never writes GPX
 or Adventure data. Table-only reports need no geometry processing or tiles.
+
+The shared tile cache stores provider raster bytes plus HTTP metadata under
+`tiles/raster-v1`, keyed by a digest of the concrete URL and request headers.
+Retry arguments and Contextily/Joblib code fingerprints are not part of that
+identity. The reader can import compatible NumPy rasters from the previous
+Contextily cache without running its function-code invalidation, and does not
+log or copy credentials into new metadata. Tile freshness follows the response
+headers (public OSM falls back to seven days when they are unavailable).
+Conditional revalidation reuses the saved payload on 304. Map jobs hold a
+shared filesystem lease; background cleanup takes an exclusive lease before
+deleting anything. The local Tile Cache preferences default to a 5 GiB LRU
+limit and no age-based deletion; Adventure retention values are historical only.
+
+The Export worker publishes a thread-safe progress snapshot for the existing
+AppKit poll timer. A summary table, each complete map section, and the final
+atomic save contribute one unit each; tile events and retries are separate
+diagnostic counts. No worker calls AppKit and no unsuccessful export reaches 100%.
+
+Word export uses `gpx_word_summary.py` and the same detached report data,
+checkpoint tables, render jobs, and caches as PDF. It writes native Word text
+and tables and crops the map and profile axes into separate inline images.
+Both writers share atomic installation and cancellation. The existing
+`pdf.*` settings apply to both formats. For source launches, install Word
+support with `./.venv/bin/python -m pip install -r requirements-report.txt`;
+the DMG and App Store build environments require these packages and include
+the DOCX template and dependency notices.
 
 PDF renderers opt into `contextily_request_timeout` with three maximum attempts,
 their cancellation event, worker progress, and a 30-second minimum read timeout
@@ -1261,6 +1300,25 @@ canonical processed geometry and thresholds without mutating it. Start/end
 markers are retained, longest breaks are prioritized, and their count never
 exceeds half the final markers. UTC elapsed intervals avoid DST arithmetic
 errors; display labels use local clock time and day offsets.
+
+PDF and Word share the physical-point track page planner in `gpx_pdf_layout.py`.
+It budgets map and profile space before packing the shared statistics and
+checkpoint table. Dense pages fold Place to one line, then select fewer
+checkpoints for both the table and plotted markers. Interval speeds run between
+the retained checkpoints; neither the canonical markers nor enrichment caches
+are trimmed. Report language is frozen in `SummaryOptions`. `report_language.py`
+localizes generated text and values without changing the app locale or tile keys.
+
+The Adventure Export snapshots active control rows and track labels without
+running playback commands. `adventure_report.py` plans overview and stage
+blocks once for both formats. Photo rows retain their track context and source
+order. `photo_report.py` resolves enabled photos, plans justified rows in
+physical points, and shares those rectangles between a streaming Quartz PDF
+and editable, page-anchored Word pictures. Word uses native headings only at
+the start of each report block and section headers for the running stage label.
+ImageIO applies the source orientation and supplies print-sized images; Word
+spools image parts to temporary storage rather than keeping all bytes in memory.
+Both writers share report progress, cancellation, and atomic replacement.
 
 The export-scoped `PDFMediaIndex` uses the canonical sidecar validator, reads
 each distinct related sidecar once, and spatially indexes existing place and
@@ -1301,10 +1359,10 @@ PDF icons without relying on installed weather-symbol fonts.
 
 Adventure Map's `show_hidden_tracks` is session-only display state. It includes
 hidden tracks in vector overlays and explicit Fit Entire Adventure extents,
-using orange strokes, without changing GPX visibility, totals, or dirty state.
+using dashed gray strokes, without changing GPX visibility, totals, or dirty state.
 
 Provider controls reside only in Map Service, preserving the existing
-`pdf.map_provider`/`pdf.geoapify_style` storage keys. PDF Export links navigate
+`pdf.map_provider`/`pdf.geoapify_style` storage keys. Diary Export links navigate
 the retained settings draft. The Keychain account label is shared, but service
 names remain provider-specific. Shared Map Generation formatting is available
 in standalone editor settings too. `map_label_layout.py` compares padded label
@@ -1928,8 +1986,8 @@ provider safeguards. Final PDF/manual PNG output continues drawing vector routes
 `track_types.py` owns normalization, type colors, derived stage IDs and pure
 numbering proposals. Standard GPX `<type>` preserves unsupported imported text
 until explicit assignment. `mycamino_gpx_editor.stage_number` is optional and
-falls back to the persistent Track Number. IDs use bijective alphabetic suffixes
-in complete-document Track Number order, including hidden tracks. Report subsets
+falls back to the persistent Sort Order. IDs use bijective alphabetic suffixes
+in complete-document Sort Order, including hidden tracks. Report subsets
 never relabel IDs. PDF summary tables use one Track ID column, including for
 singleton exported subsets; legacy Stage-column requests map to that column
 without duplicates. Individual track-page titles retain their Stage naming.
@@ -1950,6 +2008,10 @@ Unassigned stages never form a group or receive suffix IDs. PDF snapshots carry
 assignment flags so older snapshot callers retain their default-number behavior.
 
 Stage/type fields are excluded from processing and semantic fingerprints.
+The GPX editor extension stores `hidden` and `count` independently. Without
+`count`, an old `hidden=yes` becomes shown but not counted. `track_contributes`
+is the common totals rule. Visibility and counting use compact Undo deltas;
+their presentation metadata can be refreshed without rebuilding route geometry.
 `TrackMetadataUndoEntry` stores small metadata deltas rather than point XML;
 metadata changes reuse metrics and retained geometry. Numbering proposals reject
 collisions with assigned visible numbers outside the scope before mutation;

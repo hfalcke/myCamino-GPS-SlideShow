@@ -1,0 +1,26 @@
+Prepare a diary for export
+
+1. Write the diary in Word
+Save the diary as a .docx file. Start each section with Word's Heading 1 style. A short bold line containing a date or stage reference can also be recognised, but Heading 1 is the most reliable. Text, lists, and embedded pictures up to the next recognised heading belong to that section.
+
+Content before the first dated or numbered section is kept as front matter. Put the cover and foreword there, including any page breaks between them. Word keeps the original formatting and image positions; the Adventure title and table of contents start on a new page afterward. PDF uses a local LibreOffice installation to render the front matter. If that is unavailable, the export warns you and uses the standard diary layout.
+
+2. Put the date and stage in the heading
+Include the full date and stage reference where possible, for example:
+
+    Stage 9, 2020-05-09: Mettendorf to Echternacherbrück
+    30c. Etappe, 17.07.2021: Chenove to Nuits-Saint-Georges
+    Stage #30c, 2021-07-17: Chenove to Nuits-Saint-Georges
+
+myCamino recognises the keywords “Stage” and “Etappe”, as well as a reference such as “#30c”. Use an unambiguous date such as YYYY-MM-DD or DD.MM.YYYY. The date is compared with the track's recording date. Word's automatic list number is only a hint; type the Track ID directly in the heading to target a specific track. If the heading contains several references, the last one wins. Earlier references and the letter suffix are omitted from the displayed diary title. The letter still determines the match.
+
+For a rest day or another day without a track, a dated heading such as “2022-01-02: Arriving in Cluny” can become a separate chapter. Check its position in the review.
+
+3. Handle several tracks in one stage
+Tracks sharing Stage 30 may have IDs 30a, 30b, and 30c. “Stage 30c, 2021-07-17” targets 30c. If the heading says only “Stage 30”, a unique matching date can identify the track. If several tracks share that date, they appear under Review assignments. Choose the destination or drag the diary row onto a report chapter. Unresolved entries are not exported. A conflicting date or unavailable track does not silently redirect the entry to a different track.
+
+4. Embed pictures
+Insert pictures into Word rather than linking to external files. myCamino keeps their order, orientation, and aspect ratio. In new Word and PDF reports, up to three diary pictures per row appear before or after the uninterrupted text, with at least one line of space. A single diary picture can grow to use the space available. Slideshow photos leave a line of space when they share the last diary page. They can be reduced by up to 20% to save a page or fit a lone photo into the following row. Inserting a diary into an existing report does not reflow its photo pages.
+
+5. Add the diary to a report
+Enable Diary (Word document) in Export, select the .docx, and review the proposed destinations. Include the diary in a new PDF or Word report, or insert it into a new copy of an existing Word report. The source diary is not changed.

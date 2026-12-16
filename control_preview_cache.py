@@ -21,6 +21,7 @@ from Quartz import (
     CGImageSourceCreateWithURL,
     kCGImageSourceCreateThumbnailFromImageAlways,
     kCGImageSourceCreateThumbnailWithTransform,
+    kCGImageSourceShouldCacheImmediately,
     kCGImageSourceThumbnailMaxPixelSize,
 )
 
@@ -108,6 +109,22 @@ def _image_source(path):
     return CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(str(path)), None)
 
 
+def decode_media_preview(path, maximum_dimension):
+    """Decode an orientation-corrected raster without writing it to disk."""
+    source = _image_source(path)
+    if source is None:
+        return None
+    return CGImageSourceCreateThumbnailAtIndex(
+        source, 0,
+        {
+            kCGImageSourceCreateThumbnailFromImageAlways: True,
+            kCGImageSourceCreateThumbnailWithTransform: True,
+            kCGImageSourceShouldCacheImmediately: True,
+            kCGImageSourceThumbnailMaxPixelSize: int(maximum_dimension),
+        },
+    )
+
+
 def cached_thumbnail_is_valid(path):
     try:
         source = _image_source(path)
@@ -137,18 +154,7 @@ def create_or_reuse_thumbnail(
         return identity, destination, False
 
     destination.parent.mkdir(parents=True, exist_ok=True)
-    source = _image_source(identity.resolved_path)
-    if source is None:
-        return identity, None, False
-    image = CGImageSourceCreateThumbnailAtIndex(
-        source,
-        0,
-        {
-            kCGImageSourceCreateThumbnailFromImageAlways: True,
-            kCGImageSourceCreateThumbnailWithTransform: True,
-            kCGImageSourceThumbnailMaxPixelSize: int(maximum_dimension),
-        },
-    )
+    image = decode_media_preview(identity.resolved_path, maximum_dimension)
     if image is None:
         return identity, None, False
 

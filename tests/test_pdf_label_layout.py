@@ -12,7 +12,8 @@ from unittest.mock import Mock, patch
 from adventure_parameters import default_parameters
 from gpx_pdf_details import build_checkpoints, checkpoint_time, compact_place_name, compact_weather_text, coordinate_place
 from gpx_pdf_layout import (
-    continuation_figures, draw_checkpoint_markers, draw_panel, measure_panel, track_statistics,
+    _plan_profile_labels, draw_checkpoint_markers, draw_panel, draw_profile_frame, measure_panel, track_statistics,
+    profile_elevation_limits, profile_scale_bar_position,
 )
 from map_label_layout import automatic_labels_visible
 from plot_rendering import new_figure
@@ -74,7 +75,7 @@ class TrackPanelTests(unittest.TestCase):
             weather='18.4 °C · Wind 12 km/h · Rain 0.8 mm · Cloud 65% · RH 72% · 1014 hPa')
             for marker in build_checkpoints(track, default_parameters()))
 
-    def test_panel_compacts_rows_and_overflow_continues_without_losing_rows(self):
+    def test_panel_compacts_rows_with_inline_statistics(self):
         markers = self.markers()
         for size in ((8.27, 11.69), (11.69, 8.27)):
             with self.subTest(size=size):
@@ -82,43 +83,85 @@ class TrackPanelTests(unittest.TestCase):
                 statistics = tuple((f'Metric {index}', '100 km') for index in range(8))
                 layout = measure_panel(figure, size[0] * .88, statistics, markers, default_parameters())
                 self.assertEqual(len(layout.rows), 10)
-                self.assertEqual(layout.summary_height, 56)
+                self.assertEqual(layout.summary_height, 31)
                 self.assertTrue(all('\n' not in value for _, values in layout.rows for value in values))
                 self.assertTrue(all(values[5] == 'Saint-Jean-Pied-de-Port' for _, values in layout.rows))
-                first = draw_panel(figure, [.06, .7, .88, .13], layout)
-                self.assertLess(first, 10)
+                height = layout.height / (size[1] * 72)
+                self.assertEqual(draw_panel(figure, [.06, .2, .88, height], layout), 10)
                 text = ' '.join(item.get_text() for item in figure.axes[-1].texts)
                 for removed in ('CHECKPOINTS', 'since previous checkpoint', 'Start', 'End'):
                     self.assertNotIn(removed, text)
-                figures = list(continuation_figures(size, 'Track 1', layout, first))
-                self.assertTrue(figures)
-                for extra in figures:
-                    self.assertTrue(any('continued' in text.get_text() for text in extra.texts))
-                    actual_width = extra.axes[0].get_position().width * size[0] * 72
-                    self.assertAlmostEqual(actual_width, sum(layout.widths))
-                    extra.clear()
 
     def test_profile_and_map_use_clock_times_without_checkpoint_numbers(self):
         markers = self.markers()
         figure = new_figure()
         map_ax, profile_ax = figure.subplots(2)
         profile_ax.set_xlim(0, markers[-1].distance)
-        draw_checkpoint_markers(map_ax, profile_ax, markers)
+        profile_ax.set_ylim(100, 190)
+        box = profile_ax.get_window_extent()
+        labels, headroom = _plan_profile_labels(figure, box.width * 72 / figure.dpi, box.height * 72 / figure.dpi,
+                                               profile_ax.get_xlim(), profile_ax.get_ylim(), markers, 'en')
+        draw_profile_frame(profile_ax, headroom)
+        draw_checkpoint_markers(map_ax, profile_ax, markers, profile_labels=labels)
         times = [checkpoint_time(marker, markers[0].timestamp) for marker in markers]
         self.assertEqual([text.get_text() for text in profile_ax.texts], times)
         self.assertEqual([text.get_text() for text in map_ax.texts], times)
         self.assertEqual(profile_ax.child_axes, [])
         figure.canvas.draw()
         box = profile_ax.get_window_extent()
-        for label in profile_ax.texts:
+        frame = next(patch for patch in profile_ax.patches if patch.get_gid() == 'profile-frame').get_window_extent()
+        for label, marker in zip(profile_ax.texts, markers):
             self.assertEqual(label.get_gid(), 'checkpoint-time')
-            bounds = label.get_window_extent()
+            bounds = label.get_bbox_patch().get_window_extent()
             self.assertGreaterEqual(bounds.x0, box.x0)
             self.assertLessEqual(bounds.x1, box.x1)
-            self.assertGreaterEqual(bounds.y0, box.y0)
-            self.assertLess(bounds.y1, box.y1)
+            self.assertGreater(bounds.y0, profile_ax.transData.transform((marker.distance, marker.elevation))[1])
+            self.assertLess(bounds.y1, frame.y1)
         self.assertEqual(len(profile_ax.collections), len(markers))
         self.assertEqual([float(item.get_offsets()[0][0]) for item in profile_ax.collections], [item.distance for item in markers])
+
+    def test_profile_label_headroom_is_only_added_near_the_top(self):
+        figure = new_figure(dpi=144)
+        low, _, high = self.markers()[:3]
+        low = replace(low, elevation=110, distance=1)
+        high = replace(high, elevation=400, distance=8)
+        geometry = (figure, 400, 50, (0, 10), (100, 400))
+        lower_labels, headroom = _plan_profile_labels(*geometry, (low,), 'en')
+        both_labels, needed = _plan_profile_labels(*geometry, (low, high), 'en')
+        self.assertEqual(headroom, 0)
+        self.assertGreater(needed, 0)
+        self.assertEqual(lower_labels[0], both_labels[0])
+        self.assertLess(both_labels[0].bottom, 15)
+        self.assertGreater(both_labels[1].bottom, 55)
+
+    def test_close_labels_at_different_elevations_need_no_extra_clearance(self):
+        low, high = self.markers()[:2]
+        low = replace(low, elevation=100, distance=5)
+        high = replace(high, elevation=300, distance=5.1)
+        geometry = (new_figure(dpi=144), 400, 60, (0, 10), (100, 400))
+        labels, headroom = _plan_profile_labels(*geometry, (low, high), 'en')
+        self.assertEqual(headroom, 0)
+        self.assertEqual(len(labels), 2)
+        self.assertAlmostEqual(labels[1].bottom - labels[0].bottom, 40)
+
+    def test_elevation_axis_limits(self):
+        maximum = {'pdf.profile_y_span_mode': 'maximum', 'pdf.profile_min_span_m': 500}
+        zero_max = dict(maximum, **{'pdf.profile_y_start': 'zero'})
+        self.assertEqual(profile_elevation_limits([200, 340], {}), (200, 700))
+        self.assertEqual(profile_elevation_limits([200, 340], maximum), (200, 340))
+        self.assertEqual(profile_elevation_limits([200, 340], zero_max), (0, 340))
+        self.assertEqual(profile_elevation_limits([200, 340], {'pdf.profile_min_span_m': 250}), (200, 450))
+        self.assertEqual(profile_elevation_limits([200, 900], {}), (200, 900))
+        self.assertEqual(profile_elevation_limits([200, 200], maximum), (200, 201))
+        self.assertEqual(profile_elevation_limits([-45, -35], zero_max), (-45, 0))
+        self.assertEqual(profile_elevation_limits([-45, -35], maximum), (-45, -35))
+        self.assertIsNone(profile_elevation_limits([None, 42, float('nan'), float('inf')], {}))
+
+    def test_profile_scale_bar_requires_room_for_label(self):
+        ax = new_figure(figsize=(5, 1)).add_axes([.1, .2, .8, .5], xlim=(0, 10))
+        self.assertIsNone(profile_scale_bar_position(ax, 200, 340))
+        self.assertIsNone(profile_scale_bar_position(ax, 200, 450))
+        self.assertIsNotNone(profile_scale_bar_position(ax, 200, 700))
 
     def test_missing_statistics_are_omitted_and_zero_values_remain(self):
         track = SimpleNamespace(nr=2, metrics={'length_km': 0, 'speed_kmh': None, 'npoints': 0})
@@ -152,7 +195,7 @@ class TrackPanelTests(unittest.TestCase):
     def test_street_is_added_only_if_it_fits_without_wrapping(self):
         marker = replace(self.markers()[0], place='Dijon', place_detail='Rue de la Chouette')
         layout = measure_panel(new_figure(), 7, (), (marker,), default_parameters())
-        self.assertEqual(layout.rows[0][1][5], 'Dijon · Rue de la Chouette')
+        self.assertEqual(layout.rows[0][1][5], 'Dijon, Rue de la Chouette')
         marker = replace(marker, place_detail='An extremely long street name ' * 20)
         layout = measure_panel(new_figure(), 7, (), (marker,), default_parameters())
         self.assertEqual(layout.rows[0][1][5], 'Dijon')
@@ -206,4 +249,6 @@ class TrackPanelTests(unittest.TestCase):
             renderer.project_parameters['pdf.track_info'] = False
             with patch('GPXEditor.PDFMediaIndex', side_effect=AssertionError('sidecars')):
                 self.assertTrue(renderer.checkpoints_for_track(renderer.tracks[0]))
-                self.assertIsNone(renderer.track_panel(renderer.tracks[0], new_figure(), 7))
+                page = renderer.track_page(renderer.tracks[0], new_figure(figsize=renderer.report_page_inches()), 'Track 1')
+                self.assertFalse(page.panel.rows)
+                self.assertTrue(page.checkpoints)

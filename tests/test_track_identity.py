@@ -106,8 +106,8 @@ class StableTrackIdentityTests(unittest.TestCase):
         controller.push_metadata_undo.assert_called_once_with([tracks[0]])
         controller.metadata_changed.assert_called_once_with("Cleared numbers.")
         preview = controller.confirm_numbering_preview.call_args.args[0]
-        self.assertIn("Track: 3", preview)
-        self.assertIn("Stage: 7", preview)
+        self.assertIn("Sort Order: 3", preview)
+        self.assertIn("Stage Number: 7", preview)
         self.assertIn("Unassigned", preview)
         self.assertNotIn("10", preview)
 
@@ -138,14 +138,14 @@ class StableTrackIdentityTests(unittest.TestCase):
         field = Mock()
         field.stringValue.return_value = "3,1"
         controller = SimpleNamespace(tracks=tracks, selected_nrs=[], selection_field=field,
-            highlight_selected_rows=Mock(), redraw_open_plot_views=Mock())
+            highlight_selected_rows=Mock(), redraw_open_plot_views=Mock(), track_table=Mock(), schedule_track_feedback=Mock())
         controller.update_selection_field = lambda: GPXEditorController.update_selection_field(controller)
         controller.set_track_selection = lambda ids: GPXEditorController.set_track_selection(controller, ids)
         GPXEditorController.selectionFieldCommitted_.callable(controller, None)
         self.assertEqual(controller.selected_nrs, [50, 51])
         controller.selected_nrs.append(2)
         controller.update_selection_field()
-        self.assertIn("1 unnumbered", field.setToolTip_.call_args.args[0])
+        self.assertIn("1 without Sort Order", field.setToolTip_.call_args.args[0])
         self.assertNotIn("50", field.setStringValue_.call_args.args[0])
 
     def test_restore_snapshot_does_not_roll_back_next_id(self):

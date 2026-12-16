@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -86,6 +87,47 @@ class ControlMediaInventoryTests(unittest.TestCase):
         self.assertFalse(inventory.bootstrap_complete)
         self.assertEqual(states[included.name], "included")
         self.assertEqual(states[absent.name], "unclassified")
+
+    def test_external_edit_while_rendering_is_not_overwritten(self):
+        image = self.media("new.jpeg")
+        plan = geo.analyze_control_file_updates(self.project, [image], control_file=self.control,
+            tracks_summary_path=None, media_only=True, actions={image.name: "use_sidecar"})
+        item = plan.media.items[0]
+        item.apply_update = item.add_to_control = True
+        edited = "#Datum: Montag, 15.07.2024\n#CAPTION: authored edit\n"
+        def render(*_args, **_kwargs):
+            self.control.write_text(edited, encoding="utf-8")
+        with patch.object(geo, "add_media_maps_to_control_entries", side_effect=render) as maps:
+            with self.assertRaises(geo.ControlFileUpdateConflict):
+                geo.commit_control_file_update_plan(plan, update_place_names=False,
+                    media_map_options={"output_dir": self.project / "trackimages"})
+        maps.assert_called_once()
+        self.assertEqual(self.control.read_text(encoding="utf-8"), edited)
+
+    def test_map_update_waiting_for_render_can_be_cancelled(self):
+        from plot_rendering import PLOT_RENDER_LOCK
+
+        cancel, waiting = threading.Event(), threading.Event()
+        errors = []
+        def render():
+            try:
+                geo.render_media_map_specs([dict(filename="media.png", coordinates=[(50, 8)],
+                                               date=datetime(2024, 7, 15).date())], self.control,
+                    {"output_dir": self.project, "render_cancel_event": cancel, "render_wait_callback": waiting.set})
+            except Exception as exc:
+                errors.append(exc)
+        with PLOT_RENDER_LOCK, patch.object(geo, "render_media_location_map") as draw:
+            worker = threading.Thread(target=render, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(waiting.wait(2))
+            finally:
+                cancel.set()
+                worker.join(2)
+            self.assertFalse(worker.is_alive())
+            draw.assert_not_called()
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], geo.ProcessingCancelled)
 
     def test_disabled_control_row_remains_included(self):
         hidden = self.media("hidden.jpeg")

@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable
 
 import objc
 from AppKit import (
+    NSAlert,
     NSApp,
     NSBackingStoreBuffered,
     NSBox,
@@ -35,9 +36,11 @@ from AppKit import (
     NSWindowStyleMaskResizable,
     NSWindowStyleMaskTitled,
 )
-from Foundation import NSObject
+from Foundation import NSObject, NSTimer
 
 from adventure_parameters import (
+    DIARY_EXPORT_SECTION,
+    effective_map_source,
     SPECS_BY_KEY,
     changed_parameter_keys,
     default_parameters,
@@ -47,6 +50,8 @@ from adventure_parameters import (
     visible_specs_for_section,
 )
 from cocoa_button_style import apply_liquid_glass_button_style, make_liquid_glass_button
+from map_provider_utils import DEFAULT_TILE_CACHE_DIR
+from map_tile_cache import CachePreferences, GIB, inspect_cache, load_preferences, save_preferences, schedule_maintenance
 from window_lifecycle import WINDOW_REGISTRY
 
 
@@ -91,6 +96,14 @@ class CocoaParameterEditor(NSObject):
         self.advanced_checkbox = None
         self.error_label = None
         self.apply_button = None
+        self.tile_cache_values = load_preferences()
+        self.tile_cache_draft = self.tile_cache_values
+        self.tile_cache_fields = None
+        self.tile_cache_label = None
+        self.tile_cache_usage = None
+        self.tile_cache_future = None
+        self.tile_cache_timer = None
+        self.tile_cache_pending_clear = False
         return self
 
     @objc.python_method
@@ -281,27 +294,27 @@ class CocoaParameterEditor(NSObject):
         )
         subsection_height = 38.0
         provider_header_height = 104.0 if self.current_section == "Map Service" else 0.0
-        pdf_header_height = 108.0 if self.current_section == "PDF Export" else 0.0
+        pdf_header_height = 108.0 if self.current_section == DIARY_EXPORT_SECTION else 0.0
+        cache_header_height = 120.0 if self.current_section == "Map Service" else 0.0
         document_height = max(
             visible_height,
-            24.0 + provider_header_height + pdf_header_height + row_height * len(specs) + subsection_height * subsection_count,
+            24.0 + provider_header_height + pdf_header_height + cache_header_height + row_height * len(specs) + subsection_height * subsection_count,
         )
         document_width = max(520.0, float(self.form_scroll.contentSize().width))
         form_view = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, document_width, document_height))
         self.controls = {}
         self.steppers = {}
         self.tag_to_key = {}
+        self.tile_cache_fields = None
+        self.tile_cache_label = None
         cursor_y = document_height - 18.0
         if pdf_header_height:
             from map_provider_utils import provider_display_name
 
-            provider = self.draft.get("pdf.map_provider", "output")
-            if provider == "output":
-                provider = self.draft.get("maps.output_provider", "osm")
-            name = provider_display_name(provider, self.draft.get("pdf.geoapify_style", "osm-bright"))
+            name = provider_display_name(*effective_map_source(self.draft, "report"))
             explanation = self._make_label(
-                f"PDF provider: {name}. Provider choices are in Map Service.\n"
-                "Route colors, widths and overview labels are shared with Map Generation. PDF name prefixes are set below.", 11.5)
+                f"PDF and Word provider: {name}. Provider choices are in Map Service.\n"
+                "Both formats share route styling with Map Generation. Set name prefixes below.", 11.5)
             explanation.setFrame_(NSMakeRect(16, cursor_y - 48, document_width - 32, 46))
             form_view.addSubview_(explanation)
             for title, action, x in (("Map Service...", "pdfMapService:", 16),
@@ -311,9 +324,14 @@ class CocoaParameterEditor(NSObject):
                 form_view.addSubview_(button)
             cursor_y -= pdf_header_height
         if provider_header_height:
+            from map_provider_utils import provider_display_name
+
+            effective = "   |   ".join(
+                f"{label}: {provider_display_name(*effective_map_source(self.draft, use))}"
+                for label, use in (("Interactive", "interactive"), ("Slideshow", "slideshow"), ("PDF / Word", "report"))
+            )
             explanation = self._make_label(
-                "Each provider has a separate API key under the Credential name account label.\n"
-                "PDF and slideshow maps using the same provider can share that key. Public OSM needs none.", 11)
+                effective + "\nEach provider has a separate Keychain key under the Credential name. Public OSM needs none.", 11)
             explanation.cell().setWraps_(True)
             explanation.setFrame_(NSMakeRect(16, cursor_y - 50, document_width - 32, 48))
             form_view.addSubview_(explanation)
@@ -325,6 +343,9 @@ class CocoaParameterEditor(NSObject):
                     manage.setToolTip_("Set up only this provider choice and its Keychain API key.")
                     form_view.addSubview_(manage)
             cursor_y -= provider_header_height
+        if cache_header_height:
+            self._render_tile_cache(form_view, cursor_y)
+            cursor_y -= cache_header_height
         previous_subsection = ""
         for row, spec in enumerate(specs):
             if spec.subsection and spec.subsection != previous_subsection:
@@ -436,6 +457,12 @@ class CocoaParameterEditor(NSObject):
 
     def _capture_controls(self, update_error=True):
         errors = {}
+        if self.tile_cache_fields is not None:
+            try:
+                self.tile_cache_draft = CachePreferences(*(
+                    float(str(field.stringValue()).strip()) for field in self.tile_cache_fields))
+            except ValueError:
+                errors["Tile Cache"] = "Enter non-negative numbers. Zero turns a limit off."
         for key, control in self.controls.items():
             spec = SPECS_BY_KEY[key]
             try:
@@ -465,6 +492,9 @@ class CocoaParameterEditor(NSObject):
     def show(self):
         if not self.window.isVisible():
             self.draft = dict(self.values)
+            self.tile_cache_values = load_preferences()
+            self.tile_cache_draft = self.tile_cache_values
+            self.tile_cache_usage = None
         self.advanced_checkbox.setState_(NSControlStateValueOn if self.show_advanced else NSControlStateValueOff)
         self._render_section()
         self.window.makeKeyAndOrderFront_(None)
@@ -482,6 +512,11 @@ class CocoaParameterEditor(NSObject):
         if self.window is None:
             return
         WINDOW_REGISTRY.retire_owner(self)
+        if self.tile_cache_timer is not None:
+            self.tile_cache_timer.invalidate()
+            self.tile_cache_timer = None
+            self.tile_cache_future = None
+        self.tile_cache_pending_clear = False
         self.window.setDelegate_(None)
         self.window.orderOut_(None)
         self.window.close()
@@ -506,7 +541,8 @@ class CocoaParameterEditor(NSObject):
     def valueChanged_(self, sender):
         key = self.tag_to_key.get(int(sender.tag()))
         self._capture_controls()
-        if key in {"maps.interactive_provider", "maps.output_provider", "pdf.map_provider"}:
+        if key in {"maps.interactive_provider", "maps.output_provider", "pdf.map_provider",
+                   "maps.interactive_geoapify_style", "maps.output_geoapify_style", "pdf.geoapify_style"}:
             self.performSelector_withObject_afterDelay_("refreshSection:", None, 0.0)
 
     def controlTextDidChange_(self, _notification):
@@ -575,13 +611,16 @@ class CocoaParameterEditor(NSObject):
         defaults = default_parameters()
         section_set = set(self.sections)
         for key, spec in SPECS_BY_KEY.items():
-            if spec.section in section_set:
+            if spec.section in section_set and not spec.hidden:
                 self.draft[key] = defaults[key]
+        if "Map Service" in section_set:
+            self.tile_cache_draft = CachePreferences()
         self._render_section()
 
     @objc.IBAction
     def cancel_(self, _sender):
         self.draft = dict(self.values)
+        self.tile_cache_draft = self.tile_cache_values
         self.window.orderOut_(None)
         if self.cancel_callback is not None:
             self.cancel_callback()
@@ -608,6 +647,104 @@ class CocoaParameterEditor(NSObject):
         changed = changed_parameter_keys(self.values, normalized)
         if self.apply_callback is not None and self.apply_callback(normalized, changed) is False:
             return
+        if self.tile_cache_draft != self.tile_cache_values:
+            try:
+                save_preferences(self.tile_cache_draft)
+            except OSError as exc:
+                self.error_label.setStringValue_(f"Could not save Tile Cache settings: {exc.strerror or exc}")
+                return
+            self.tile_cache_values = self.tile_cache_draft
+            schedule_maintenance(DEFAULT_TILE_CACHE_DIR, force=True)
         self.values = normalized
         self.draft = dict(normalized)
         self.window.orderOut_(None)
+
+    def _render_tile_cache(self, form_view, top):
+        title = self._make_label("Tile Cache", 13, True)
+        title.setFrame_(NSMakeRect(16, top - 22, 200, 22))
+        form_view.addSubview_(title)
+        limit = self._make_text_field(f"{self.tile_cache_draft.limit_gib:g}")
+        age = self._make_text_field(f"{self.tile_cache_draft.expire_days:g}")
+        self.tile_cache_fields = (limit, age)
+        for x, label, field in ((16, "Size limit (GiB)", limit), (235, "Delete after (days)", age)):
+            text = self._make_label(label, 12)
+            text.setFrame_(NSMakeRect(x, top - 54, 118, 24))
+            field.setFrame_(NSMakeRect(x + 122, top - 54, 62, 24))
+            field.setDelegate_(self)
+            field.setToolTip_("Enter 0 to turn this limit off. Provider freshness still applies.")
+            form_view.addSubview_(text)
+            form_view.addSubview_(field)
+        hint = self._make_label("0 means off. Provider freshness rules still apply.", 11)
+        hint.setFrame_(NSMakeRect(16, top - 78, 450, 20))
+        form_view.addSubview_(hint)
+        self.tile_cache_label = self._make_label("Checking cache usage...", 11)
+        self.tile_cache_label.setFrame_(NSMakeRect(16, top - 108, 315, 22))
+        form_view.addSubview_(self.tile_cache_label)
+        button = self._make_button("Clear Tile Cache...", "clearTileCache:")
+        button.setFrame_(NSMakeRect(330, top - 108, 150, 25))
+        form_view.addSubview_(button)
+        if self.tile_cache_usage is None and self.tile_cache_future is None:
+            self._start_tile_cache_task()
+        self._show_tile_cache_usage()
+
+    def _show_tile_cache_usage(self):
+        if self.tile_cache_label is not None and self.tile_cache_usage is not None:
+            usage = self.tile_cache_usage
+            self.tile_cache_label.setStringValue_(
+                f"On disk: {usage.bytes / 1024**2:,.1f} MiB ({usage.removable_bytes / 1024**2:,.1f} MiB clearable)")
+
+    def _start_tile_cache_task(self, *, clear=False, confirm=False):
+        self.tile_cache_future = (inspect_cache(DEFAULT_TILE_CACHE_DIR, clear=clear), clear, confirm)
+        if self.tile_cache_timer is None:
+            self.tile_cache_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                .15, self, "pollTileCache:", None, True)
+
+    @objc.IBAction
+    def clearTileCache_(self, _sender):
+        if self.tile_cache_pending_clear:
+            return
+        if self.tile_cache_future is None:
+            self._start_tile_cache_task(confirm=True)
+        elif not self.tile_cache_future[1]:
+            self.tile_cache_future = (self.tile_cache_future[0], False, True)
+
+    @objc.IBAction
+    def pollTileCache_(self, _timer):
+        if self.tile_cache_pending_clear and self.tile_cache_future is None:
+            self.tile_cache_pending_clear = False
+            self._start_tile_cache_task(clear=True)
+            return
+        task = self.tile_cache_future
+        if task is None or not task[0].done():
+            return
+        self.tile_cache_timer.invalidate()
+        self.tile_cache_timer = self.tile_cache_future = None
+        try:
+            result = task[0].result()
+        except OSError as exc:
+            if self.tile_cache_label is not None:
+                self.tile_cache_label.setStringValue_(f"Tile cache unavailable: {exc.strerror or exc}")
+            return
+        if task[1]:
+            if result is None:
+                self.tile_cache_pending_clear = True
+                if self.tile_cache_label is not None:
+                    self.tile_cache_label.setStringValue_("Cache clear queued until map work finishes.")
+                self.tile_cache_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                    2., self, "pollTileCache:", None, True)
+            else:
+                self._start_tile_cache_task()
+            return
+        self.tile_cache_usage = result
+        self._show_tile_cache_usage()
+        if not task[2] or not result.removable_bytes or not self.window.isVisible() or self.current_section != "Map Service":
+            return
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_("Clear cached map tiles?")
+        alert.setInformativeText_(
+            f"This can free {result.removable_bytes / 1024**2:,.1f} MiB. Protected public OpenStreetMap "
+            "tiles, generated maps, reports and Adventure files will not be removed.")
+        alert.addButtonWithTitle_("Clear Tiles")
+        alert.addButtonWithTitle_("Cancel")
+        if int(alert.runModal()) == 1000:
+            self._start_tile_cache_task(clear=True)

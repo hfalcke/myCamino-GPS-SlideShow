@@ -2,7 +2,7 @@
 from pathlib import Path
 import runpy
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 PROJECT_ROOT = Path(SPECPATH).resolve()
 APPLICATION_METADATA = runpy.run_path(str(PROJECT_ROOT / 'application_metadata.py'))
@@ -15,6 +15,8 @@ hiddenimports += collect_submodules('AppKit')
 hiddenimports += collect_submodules('Foundation')
 hiddenimports += collect_submodules('CoreLocation')
 hiddenimports += collect_submodules('Quartz')
+hiddenimports += collect_submodules('AVFoundation')
+hiddenimports += collect_submodules('AVKit')
 hiddenimports += collect_submodules(
     'matplotlib',
     filter=lambda name: not (
@@ -37,6 +39,9 @@ a = Analysis(
         ('MyCaminoLogo-ohneText.png', '.'),
         ('docs', 'docs'),
         ('build/license_bundle/app_resources/licenses', 'licenses'),
+        *collect_data_files('docx', includes=['templates/*']),
+        # python-docx loads footer XML through docx/parts/../templates.
+        *collect_data_files('docx', include_py_files=True, includes=['parts/__init__.py']),
     ],
     hiddenimports=hiddenimports,
     hookspath=[],

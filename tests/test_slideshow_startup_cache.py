@@ -39,6 +39,7 @@ class PersistentStartupTests(unittest.TestCase):
             track_geometry_fingerprint=track['track_geometry_fingerprint'], track_number=1,
             overlay_track_types=[track.get('track_type', 'unassigned')] * count,
             overlay_hidden_tracks=[bool(track.get('hidden'))] * count,
+            overlay_count_tracks=[track.get('count', True)] * count,
             unrelated={'keep': [1, 2, 3]}, **values)
         self.standard = self.maps / track['track_plot_image_filename']
         self.timelapse = self.maps / track['track_plot_time_lapse_image_filename']
@@ -51,6 +52,7 @@ class PersistentStartupTests(unittest.TestCase):
             background_only=True, map_content_version=MAP_CONTENT_VERSION,
             source_track_geometry_fingerprints=[track['track_geometry_fingerprint']],
             overlay_track_types=[track.get('track_type', 'unassigned')] * count,
+            overlay_count_tracks=[track.get('count', True)] * count,
             overlay_hidden_tracks=[bool(track.get('hidden'))] * count)))
         self.control = self.root / 'trip.lst'
         self.control.write_text(f'#Overviewmap: {self.overview.name}\n#Map: {self.standard.name}\nphoto.jpeg\n')

@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable
 from track_types import TRACK_TYPES
+from report_language import REPORT_LANGUAGES
 
 from gpx_processing import (
     DEFAULT_RUNNING_SPEED_WINDOW_DISTANCE_M,
@@ -15,6 +16,7 @@ from gpx_processing import (
 
 
 PARAMETER_SCHEMA_VERSION = 30
+DIARY_EXPORT_SECTION = "Diary Export"
 PARAMETER_SIGNATURE_ALIASES = {
     "maps.provider": "maps.output_provider",
 }
@@ -106,14 +108,14 @@ PARAMETER_SPECS = (
     ParameterSpec("slideshow.weather_primary", "Slide Show", "Primary weather value", "temperature", "choice", "Primary historical-weather value shown in the header.", choices=_choice(("temperature", "Temperature"), ("wind", "Wind"), ("precipitation", "Precipitation"), ("humidity", "Humidity"), ("pressure", "Pressure"), ("cloud_cover", "Cloud cover"), ("none", "None")), subsection="Header"),
     ParameterSpec("slideshow.weather_secondary", "Slide Show", "Secondary weather value", "none", "choice", "Optional second historical-weather value shown when space permits.", choices=_choice(("none", "None"), ("temperature", "Temperature"), ("wind", "Wind"), ("precipitation", "Precipitation"), ("humidity", "Humidity"), ("pressure", "Pressure"), ("cloud_cover", "Cloud cover")), subsection="Header"),
 
-    ParameterSpec("trackmaps.ordering", "Map Generation", "Track ordering", "track_number", "choice", "Order the batch map/table listing by recording date or original track number. New slideshow control files always follow the current Track Table order; this does not reorder playback.", choices=_choice(("date", "Date"), ("track_number", "Track number"))),
+    ParameterSpec("trackmaps.ordering", "Map Generation", "Track ordering", "track_number", "choice", "Order the batch map/table listing by recording date or Sort Order. New slideshow control files always follow the current Track Table order; this does not reorder playback.", choices=_choice(("date", "Date"), ("track_number", "Sort Order"))),
     ParameterSpec("trackmaps.route_source", "Map Generation", "Journey source", "automatic", "choice", "Use GPX tracks when available, require GPX tracks, or build date stages from media locations.", choices=_choice(("automatic", "Automatic"), ("gpx", "GPX tracks"), ("media", "Media locations"))),
     ParameterSpec("trackmaps.gpx_overlay", "Map Generation", "GPX route display", "line", "choice", "Draw the measured GPX route dynamically or hide it.", choices=_choice(("line", "Line"), ("hidden", "Hidden"))),
     ParameterSpec("trackmaps.media_overlay", "Map Generation", "Media route display", "dots", "choice", "Show measured photo positions as dots, connect them by an estimated line, or hide them.", choices=_choice(("dots", "Photo dots"), ("interpolated", "Interpolated line"), ("hidden", "Hidden"))),
     ParameterSpec("trackmaps.dynamic_header", "Map Generation", "Show map header", True, "bool", "Draw map titles and dates dynamically so their appearance can be changed without rebuilding the basemap."),
     ParameterSpec("trackmaps.track_title", "Slide Show", "Track title", "endpoint_places", "choice", "Choose the first GPX-stage header line: reverse-geocoded start and destination places, with the GPX track name as fallback, or always the original GPX track name.", choices=_choice(("endpoint_places", "Start - destination"), ("track_name", "GPX track name")), subsection="Header"),
     ParameterSpec("slideshow.remove_name_prefix", "Slide Show", "Remove track name prefix", "", "text", "Remove this exact leading text from displayed GPX track names, including the name fallback for endpoint titles. Does not change place names, tracks, or map files.", subsection="Header"),
-    ParameterSpec("slideshow.title_number", "Slide Show", "Title number", "stage", "choice", "Prefix the active track title with its Stage number or stable Track ID. Display only; filenames and identities never change.", choices=_choice(("none", "None"), ("stage", "Stage number"), ("track", "Track ID")), subsection="Header"),
+    ParameterSpec("slideshow.title_number", "Slide Show", "Title number", "stage", "choice", "Prefix the active track title with its Stage Number or stable Track ID. Display only; filenames and identities never change.", choices=_choice(("none", "None"), ("stage", "Stage Number"), ("track", "Track ID")), subsection="Header"),
     ParameterSpec("slideshow.title_number_format", "Slide Show", "Number format", "period", "choice", "Use 7. TITLE / 7b. TITLE or #7 TITLE / #7b TITLE, without leading zeros.", choices=_choice(("period", "Number with period"), ("hash", "Hash prefix")), subsection="Header"),
     ParameterSpec("slideshow.include_hidden_tracks", "Slide Show", "Include hidden tracks in slideshow", False, "bool", "Include hidden tracks and their associated media when starting generated-stage playback. Hidden routes remain gray and never contribute to stage statistics. Takes effect on the next Start; legacy authored control files retain their existing behavior."),
     ParameterSpec("trackmaps.image_size", "Map Generation", "Image size", "1920x1080", "image_size", "Output map dimensions in pixels."),
@@ -149,23 +151,35 @@ PARAMETER_SPECS = (
     ParameterSpec("gpx.elevation_headroom_fraction", "GPX Processing", "Elevation headroom", 0.08, "fraction", "Vertical headroom above and below elevation profiles.", 0.0, 1.0, unit="%"),
     ParameterSpec("gpx.maximum_map_tiles", "GPX Processing", "Maximum interactive tiles", 48, "int", "Lower zoom automatically when an interactive map would exceed this tile count.", 1, 1000, advanced=True),
 
-    ParameterSpec("pdf.track_info", "PDF Export", "Track information box", True, "bool", "Show detailed information below each track title."),
-    ParameterSpec("pdf.remove_name_prefix", "PDF Export", "Remove track name prefix", "", "text", "Default prefix removed from PDF track names, map labels, and titles only. The PDF Summary window may override it for one report."),
-    ParameterSpec("pdf.track_statistics", "PDF Export", "Track statistics", True, "bool", "Include recording time, distances, speeds, elevation statistics, and point count."),
-    ParameterSpec("pdf.checkpoints", "PDF Export", "Timed checkpoints", True, "bool", "Mark checkpoints and breaks on individual track maps and profiles and list their details."),
-    ParameterSpec("pdf.checkpoint_weather", "PDF Export", "Checkpoint weather", True, "bool", "Reuse nearby weather. Missing weather may be retrieved when historical weather is enabled and checkpoint retrieval is allowed."),
-    ParameterSpec("pdf.checkpoint_places", "PDF Export", "Checkpoint places", True, "bool", "Reuse nearby places, adding street or landmark detail when space permits."),
-    ParameterSpec("pdf.retrieve_checkpoint_data", "PDF Export", "Retrieve missing checkpoint information", True, "bool", "Retrieve missing places and weather before rendering, following Locations and Weather consent/settings. Store results only in a separate PDF checkpoint sidecar."),
-    ParameterSpec("pdf.checkpoint_reuse_radius_m", "PDF Export", "Checkpoint reuse radius", 1000.0, "float", "Reuse place/weather records within this radius for PDFs only. Weather must also be within thirty minutes. Media freshness rules remain unchanged.", 0.0, 100000.0, unit="m"),
-    ParameterSpec("pdf.maximum_markers", "PDF Export", "Maximum checkpoint markers", 10, "int", "Includes start and end. Breaks use no more than half the final markers.", 2, 100),
-    ParameterSpec("pdf.marker_interval_minutes", "PDF Export", "Preferred checkpoint spacing", 60.0, "float", "Increase spacing automatically when the marker limit is reached.", 1.0, 10080.0, unit="min"),
-    ParameterSpec("pdf.break_duration_minutes", "PDF Export", "Minimum break duration", 20.0, "float", "A stationary run must last longer than this duration to count as a break.", 1.0, 10080.0, unit="min"),
-    ParameterSpec("pdf.break_radius_m", "PDF Export", "Break radius", 100.0, "float", "Positions must remain within this distance of a break's arrival position.", 1.0, 10000.0, unit="m"),
-    ParameterSpec("pdf.document_dpi", "PDF Export", "Document DPI", 200, "int", "Rendering resolution for PDF pages.", 72, 1200),
-    ParameterSpec("pdf.map_dpi", "PDF Export", "Embedded map DPI", 600, "int", "Pixel density used for embedded PDF maps.", 72, 2400),
-    ParameterSpec("pdf.overview_zoom", "PDF Export", "Overview zoom", 8, "int", "Detail ceiling for PDF overview maps, automatically raised to at least the PDF track zoom for small areas. The tile limit lowers zoom to fit the exported extent.", 0, 22),
-    ParameterSpec("pdf.track_zoom", "PDF Export", "Track zoom", 14, "int", "Tile zoom for PDF track maps.", 0, 22),
-    ParameterSpec("pdf.maximum_map_tiles", "PDF Export", "Maximum PDF map tiles", 24, "int", "Maximum tile count for one embedded PDF map.", 1, 1000, advanced=True),
+    ParameterSpec("pdf.track_info", DIARY_EXPORT_SECTION, "Track information box", True, "bool", "Show detailed information below each track title."),
+    ParameterSpec("pdf.language", DIARY_EXPORT_SECTION, "Report language", "en", "choice", "Default language for PDF and Word reports. The Export window can override it for one report.", choices=REPORT_LANGUAGES),
+    ParameterSpec("pdf.remove_name_prefix", DIARY_EXPORT_SECTION, "Remove track name prefix", "", "text", "Default prefix removed from exported track names, map labels, and titles only. The Export window may override it for one report."),
+    ParameterSpec("pdf.track_statistics", DIARY_EXPORT_SECTION, "Track statistics", True, "bool", "Include recording time, distances, speeds, elevation statistics, and point count."),
+    ParameterSpec("pdf.stage_heading_identity", DIARY_EXPORT_SECTION, "Stage number and name", "both", "choice",
+                  "Choose whether the heading above the stage statistics shows the stage-based Track ID, the stage name, both, or neither. Applies to Word and PDF.",
+                  choices=_choice(("both", "Both"), ("number", "Stage number only"), ("name", "Name only"), ("none", "Neither")),
+                  subsection="Stage Heading"),
+    ParameterSpec("pdf.stage_heading_details", DIARY_EXPORT_SECTION, "Date and length", "both", "choice",
+                  "Choose whether the heading above the stage statistics shows the recording date, the track length, both, or neither. Applies to Word and PDF.",
+                  choices=_choice(("both", "Both"), ("date", "Date only"), ("length", "Length only"), ("none", "Neither")),
+                  subsection="Stage Heading"),
+    ParameterSpec("pdf.profile_y_start", DIARY_EXPORT_SECTION, "Y-axis start", "minimum", "choice", "Start at the lowest plotted elevation or at zero. Below-sea-level elevations always remain visible.", choices=_choice(("minimum", "Lowest elevation"), ("zero", "Zero")), subsection="Elevation Profile"),
+    ParameterSpec("pdf.profile_y_span_mode", DIARY_EXPORT_SECTION, "Y-axis span", "minimum", "choice", "Keep at least the configured span, or choose Maximum to fit the highest plotted elevation exactly.", choices=_choice(("minimum", "Minimum span"), ("maximum", "Maximum")), subsection="Elevation Profile"),
+    ParameterSpec("pdf.profile_min_span_m", DIARY_EXPORT_SECTION, "Minimum Y-axis span", 500, "int", "Minimum vertical range of the profile in Minimum span mode. Maximum does not use this value.", 1, 20000, unit="m", subsection="Elevation Profile"),
+    ParameterSpec("pdf.checkpoints", DIARY_EXPORT_SECTION, "Timed checkpoints", True, "bool", "Mark checkpoints and breaks on individual track maps and profiles and list their details."),
+    ParameterSpec("pdf.checkpoint_weather", DIARY_EXPORT_SECTION, "Checkpoint weather", True, "bool", "Reuse nearby weather. Missing weather may be retrieved when historical weather is enabled and checkpoint retrieval is allowed."),
+    ParameterSpec("pdf.checkpoint_places", DIARY_EXPORT_SECTION, "Checkpoint places", True, "bool", "Reuse nearby places, adding street or landmark detail when space permits."),
+    ParameterSpec("pdf.retrieve_checkpoint_data", DIARY_EXPORT_SECTION, "Retrieve missing checkpoint information", True, "bool", "Retrieve missing places and weather before rendering, following Locations and Weather consent/settings. Store results only in a separate PDF checkpoint sidecar."),
+    ParameterSpec("pdf.checkpoint_reuse_radius_m", DIARY_EXPORT_SECTION, "Checkpoint reuse radius", 1000.0, "float", "Reuse place/weather records within this radius in exported reports. Weather must also be within thirty minutes. Media freshness rules remain unchanged.", 0.0, 100000.0, unit="m"),
+    ParameterSpec("pdf.maximum_markers", DIARY_EXPORT_SECTION, "Maximum checkpoint markers", 10, "int", "Includes start and end. Breaks use no more than half the final markers.", 2, 100),
+    ParameterSpec("pdf.marker_interval_minutes", DIARY_EXPORT_SECTION, "Preferred checkpoint spacing", 60.0, "float", "Increase spacing automatically when the marker limit is reached.", 1.0, 10080.0, unit="min"),
+    ParameterSpec("pdf.break_duration_minutes", DIARY_EXPORT_SECTION, "Minimum break duration", 20.0, "float", "A stationary run must last longer than this duration to count as a break.", 1.0, 10080.0, unit="min"),
+    ParameterSpec("pdf.break_radius_m", DIARY_EXPORT_SECTION, "Break radius", 100.0, "float", "Positions must remain within this distance of a break's arrival position.", 1.0, 10000.0, unit="m"),
+    ParameterSpec("pdf.document_dpi", DIARY_EXPORT_SECTION, "Document DPI", 200, "int", "Rendering resolution for PDF pages and Word map and profile images.", 72, 1200),
+    ParameterSpec("pdf.map_dpi", DIARY_EXPORT_SECTION, "Embedded map DPI", 600, "int", "Pixel density used for embedded PDF maps.", 72, 2400),
+    ParameterSpec("pdf.overview_zoom", DIARY_EXPORT_SECTION, "Overview zoom", 8, "int", "Detail ceiling for PDF overview maps, automatically raised to at least the PDF track zoom for small areas. The tile limit lowers zoom to fit the exported extent.", 0, 22),
+    ParameterSpec("pdf.track_zoom", DIARY_EXPORT_SECTION, "Track zoom", 14, "int", "Tile zoom for PDF track maps.", 0, 22),
+    ParameterSpec("pdf.maximum_map_tiles", DIARY_EXPORT_SECTION, "Maximum PDF map tiles", 24, "int", "Maximum tile count for one embedded PDF map.", 1, 1000, advanced=True),
 
     ParameterSpec("locations.add_place_names", "Locations", "Add place names", True, "bool", "Add readable place names while media metadata is prepared or updated."),
     ParameterSpec("locations.reuse_radius_m", "Locations", "Place-name search radius", 150.0, "float", "GPS positions within this radius reuse the same place name. This reduces map lookups and speeds up place-name extraction.", 0.0, 100000.0, unit="m"),
@@ -179,16 +193,18 @@ PARAMETER_SPECS = (
     ParameterSpec("weather.credential_id", "Weather", "Credential name", "default", "text", "macOS Keychain account name for an Open-Meteo customer API key; the key is never stored in the Adventure."),
     ParameterSpec("weather.timeout_seconds", "Weather", "Request timeout", 20.0, "float", "Maximum wait for one historical-weather request.", 1.0, 300.0, advanced=True, unit="s"),
 
-    ParameterSpec("maps.interactive_provider", "Map Service", "Interactive provider", "osm", "choice", "Provider used for interactive GPX Editor maps. Public OpenStreetMap is suitable for this use.", choices=_choice(("osm", "OpenStreetMap (public)"), ("geoapify", "Geoapify"), ("thunderforest", "Thunderforest"), ("stadia", "Stadia Maps"), ("esri", "Esri World Street Map"), ("custom", "Custom XYZ"))),
-    ParameterSpec("maps.output_provider", "Map Service", "Slideshow-map provider", "osm", "choice", "Provider for generated slideshow PNGs, and PDFs when they inherit this provider.", choices=_choice(("osm", "OpenStreetMap (manual only)"), ("geoapify", "Geoapify (recommended)"), ("thunderforest", "Thunderforest"), ("stadia", "Stadia Maps"), ("esri", "Esri World Street Map"), ("custom", "Custom XYZ"))),
-    ParameterSpec("pdf.map_provider", "Map Service", "PDF provider", "output", "choice", "Override the provider for PDFs only, or inherit the slideshow-map provider.", choices=_choice(("output", "Use slideshow-map provider"), ("osm", "OpenStreetMap (public)"), ("geoapify", "Geoapify"), ("thunderforest", "Thunderforest"), ("stadia", "Stadia Maps"), ("esri", "Esri World Street Map"), ("custom", "Custom XYZ"))),
-    ParameterSpec("pdf.geoapify_style", "Map Service", "Geoapify PDF style", "osm-bright", "choice", "PDFs only: each tile style has its own cache. Slideshow maps keep their existing style.", choices=_choice(("osm-bright", "OSM Bright"), ("osm-carto", "OSM Carto"))),
+    ParameterSpec("maps.interactive_provider", "Map Service", "Interactive provider", "osm", "choice", "Choose a provider or inherit the slideshow provider and style.", choices=_choice(("output", "Use slideshow provider and style"), ("osm", "OpenStreetMap (public)"), ("geoapify", "Geoapify"), ("thunderforest", "Thunderforest"), ("stadia", "Stadia Maps"), ("esri", "Esri World Street Map"), ("custom", "Custom XYZ"))),
+    ParameterSpec("maps.output_provider", "Map Service", "Slideshow-map provider", "osm", "choice", "Provider for generated slideshow PNGs and reports that inherit this provider.", choices=_choice(("osm", "OpenStreetMap (manual only)"), ("geoapify", "Geoapify (recommended)"), ("thunderforest", "Thunderforest"), ("stadia", "Stadia Maps"), ("esri", "Esri World Street Map"), ("custom", "Custom XYZ"))),
+    ParameterSpec("pdf.map_provider", "Map Service", "PDF / Word provider", "output", "choice", "Override the map source for reports, or inherit the slideshow provider and style.", choices=_choice(("output", "Use slideshow provider and style"), ("osm", "OpenStreetMap (public)"), ("geoapify", "Geoapify"), ("thunderforest", "Thunderforest"), ("stadia", "Stadia Maps"), ("esri", "Esri World Street Map"), ("custom", "Custom XYZ"))),
+    ParameterSpec("maps.output_geoapify_style", "Map Service", "Slideshow Geoapify style", "osm-bright", "choice", "Used for slideshow maps and map sources that inherit from them.", choices=_choice(("osm-bright", "OSM Bright"), ("osm-carto", "OSM Carto"))),
+    ParameterSpec("maps.interactive_geoapify_style", "Map Service", "Interactive Geoapify style", "osm-bright", "choice", "Used only when Geoapify is selected explicitly for interactive maps.", choices=_choice(("osm-bright", "OSM Bright"), ("osm-carto", "OSM Carto"))),
+    ParameterSpec("pdf.geoapify_style", "Map Service", "PDF / Word Geoapify style", "osm-bright", "choice", "Used when Geoapify is selected explicitly for reports. Styles have separate entries in the shared tile cache.", choices=_choice(("osm-bright", "OSM Bright"), ("osm-carto", "OSM Carto"))),
     ParameterSpec("maps.credential_id", "Map Service", "Credential name", "default", "text", "Keychain account label, not an API key. Each provider has a separate secret under this name; PDF and slideshow maps can reuse it. OSM needs none."),
     ParameterSpec("maps.custom_url", "Map Service", "Custom URL template", "", "text", "HTTPS tile URL containing {z}, {x}, and {y}.", advanced=True),
     ParameterSpec("maps.custom_attribution", "Map Service", "Custom attribution", "", "text", "Required map attribution for a custom provider.", advanced=True),
     ParameterSpec("maps.maximum_zoom", "Map Service", "Maximum provider zoom", 19, "int", "Maximum supported tile zoom.", 0, 30),
     ParameterSpec("maps.request_timeout_seconds", "Map Service", "Tile request timeout", 12.0, "float", "Wait for connecting to a map service or receiving tile data. Hosted PDF maps allow at least 30 seconds for tile data; larger values here are respected.", 1.0, 300.0, advanced=True, unit="s"),
-    ParameterSpec("maps.cache_retention_hours", "Map Service", "Tile cache retention", 720.0, "float", "Delete cached tiles older than this age. Public OSM tiles are retained for at least seven days.", 0.0, 8760.0, advanced=True, unit="h"),
+    ParameterSpec("maps.cache_retention_hours", "Map Service", "Legacy tile cache retention", 720.0, "float", "Retained for compatibility with earlier versions; cleanup now uses local Tile Cache settings.", 0.0, 8760.0, hidden=True, unit="h"),
     ParameterSpec("track_types.new_track_default", "Track Types", "Default type for new tracks", "pilgrimage", "choice", "Used only for newly created tracks. Imported and existing tracks keep their types.", choices=tuple((key, label) for key, label, _, _ in TRACK_TYPES)),
     *(ParameterSpec(f"track_types.{key}_color", "Track Types", label, color, "color", "Route, profile and symbol color. Hidden tracks remain light gray.") for key, label, color, _ in TRACK_TYPES),
 )
@@ -196,7 +212,7 @@ PARAMETER_SPECS = (
 
 SPECS_BY_KEY = {spec.key: spec for spec in PARAMETER_SPECS}
 SECTION_ORDER = tuple(dict.fromkeys(spec.section for spec in PARAMETER_SPECS))
-EDITOR_PARAMETER_SECTIONS = ("GPX Processing", "PDF Export", "Map Service", "Map Generation", "Track Types")
+EDITOR_PARAMETER_SECTIONS = ("GPX Processing", DIARY_EXPORT_SECTION, "Map Service", "Map Generation", "Track Types")
 EDITOR_PARAMETER_KEYS = tuple(
     spec.key for spec in PARAMETER_SPECS if spec.section in EDITOR_PARAMETER_SECTIONS
 )
@@ -213,6 +229,16 @@ def specs_for_section(section: str, include_advanced: bool = False) -> tuple[Par
         for spec in PARAMETER_SPECS
         if spec.section == section and not spec.hidden and (include_advanced or not spec.advanced)
     )
+
+
+def effective_map_source(values, use):
+    output = values.get("maps.output_provider", "osm")
+    style = values.get("maps.output_geoapify_style", "osm-bright")
+    if use == "interactive" and values.get("maps.interactive_provider", "osm") != "output":
+        return values.get("maps.interactive_provider", "osm"), values.get("maps.interactive_geoapify_style", "osm-bright")
+    if use == "report" and values.get("pdf.map_provider", "output") != "output":
+        return values["pdf.map_provider"], values.get("pdf.geoapify_style", "osm-bright")
+    return output, style
 
 
 def visible_specs_for_section(
@@ -342,6 +368,7 @@ def validate_parameters(values: dict[str, Any]) -> dict[str, str]:
         if "custom" in {
             normalized["maps.interactive_provider"],
             normalized["maps.output_provider"],
+            normalized["pdf.map_provider"],
         }:
             template = normalized["maps.custom_url"]
             if not template.startswith("https://") or not all(token in template for token in ("{z}", "{x}", "{y}")):
@@ -363,6 +390,9 @@ def normalize_parameters(raw: Any) -> dict[str, Any]:
     if legacy_map_provider:
         values.setdefault("maps.interactive_provider", legacy_map_provider)
         values.setdefault("maps.output_provider", legacy_map_provider)
+    if ("maps.output_geoapify_style" not in values and values.get("maps.output_provider") == "geoapify"
+            and values.get("pdf.map_provider", "output") == "output" and values.get("pdf.geoapify_style") == "osm-carto"):
+        values["pdf.map_provider"] = "geoapify"
     if "slideshow.header_background" not in values and "timelapse.header_background" in values:
         values["slideshow.header_background"] = values["timelapse.header_background"]
     values.pop("timelapse.header_background", None)
@@ -474,6 +504,7 @@ def map_affecting_parameter_keys() -> frozenset[str]:
             "gpx.maximum_vdop",
             "gpx.elevation_smoothing_distance_m",
             "maps.output_provider",
+            "maps.output_geoapify_style",
             "maps.custom_url",
             "maps.custom_attribution",
             "maps.maximum_zoom",
@@ -488,6 +519,8 @@ def parameter_subset(values: dict[str, Any], keys: Iterable[str]) -> dict[str, A
 def normalize_parameter_signature(signature: dict[str, Any]) -> dict[str, Any]:
     """Return a canonical saved signature across renamed parameter keys."""
     normalized = dict(signature)
+    if normalized.get("maps.output_geoapify_style") == "osm-bright":
+        normalized.pop("maps.output_geoapify_style")
     for legacy_key, current_key in PARAMETER_SIGNATURE_ALIASES.items():
         if legacy_key not in normalized:
             continue

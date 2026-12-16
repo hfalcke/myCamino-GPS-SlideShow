@@ -89,6 +89,7 @@ from adventure_map_workspace import (
     normalized_screen_rectangle,
     ordered_media_viewer_paths,
     resolved_media_paths,
+    match_indexed_media_selection,
     screen_rectangles_intersect,
     should_expand_media_thumbnails,
     extent_from_track_summary,
@@ -135,6 +136,7 @@ from GPXEditor import (
     GPXEditorController,
     bundled_resource_path,
     lonlat_to_web_mercator,
+    track_has_waypoints,
 )
 from json_storage import atomic_write_json
 from interactive_tile_viewport import (
@@ -237,7 +239,7 @@ def _write_recovery_snapshot(
     recovery.write(snapshot)
 
 
-def _write_gpx_checkpoint(path: Path, root: ET.Element):
+def _write_gpx_checkpoint(path: Path, root: ET.Element, presentation=None):
     """Atomically persist a detached GPX tree and calculate its identity."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -255,7 +257,18 @@ def _write_gpx_checkpoint(path: Path, root: ET.Element):
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+    if presentation:
+        _refresh_workspace_track_flags(path, presentation)
     return build_gpx_identity(path)
+
+
+def _refresh_workspace_track_flags(gpx_path, presentation):
+    from gpx_tracks_table import refresh_saved_track_flags
+    summary, flags = presentation
+    try:
+        refresh_saved_track_flags(summary, flags, expected_source=gpx_path)
+    except (OSError, ValueError):
+        pass  # The GPX is authoritative; slideshow preflight can repair the summary.
 
 
 MEDIA_EXTENSIONS = {
@@ -336,7 +349,11 @@ class AdventureMapController(NSObject):
         self.control_rows = []
         self.temporary_control_model = False
         self.media_items: list[MediaMapItem] = []
+        self.indexed_media_paths: set[Path] = set()
         self.media_clusters = []
+        self.media_projection_key = None
+        self.projected_media_source = None
+        self.media_cluster_paths = {}
         self.media_hit_targets = []
         self.show_media_icons = True
         self.show_hidden_tracks = False
@@ -349,7 +366,6 @@ class AdventureMapController(NSObject):
         self.media_selection_base: set[Path] = set()
         self.media_viewer = None
         self.selected_track_identity = ""
-        self.track_media_identity_cache = {}
         self.map_state = "overview"
         self.focused_track_nr = None
         self.overview_viewport = None
@@ -423,6 +439,7 @@ class AdventureMapController(NSObject):
         self.journal_refresh_timer = None
         self.startup_in_progress = False
         self.startup_map_generation = 0
+        self.startup_map_deadline = None
         self.startup_extent_applied = False
         self.startup_media_extent_pending = False
         self.pending_startup_gpx_path = None
@@ -486,6 +503,32 @@ class AdventureMapController(NSObject):
         existing = self.gpx_controller.existing_plot_view("overview")
         if existing:
             self._attach_map_window(existing[0], existing[1])
+
+    @objc.python_method
+    def _reset_startup_map_priority(self):
+        self.gpx_controller.cancel_track_feedback()
+        self.startup_map_generation += 1
+        self.startup_map_deadline = None
+        self.startup_extent_applied = False
+        self.pending_startup_gpx_path = None
+        self.startup_track_loading = self.startup_media_scan_deferred = False
+        self.startup_watcher_deferred = self.startup_post_track_work_pending = False
+        self.startup_pending_media_paths.clear()
+        if self.gpx_controller.track_load_timer is not None:
+            self.gpx_controller.on_initial_load_complete_callback = None
+            self.gpx_controller.cancel_staged_track_loading()
+        self.media_index_generation += 1
+        self._clear_background_progress("media_index")
+        self.media_items = []
+        self.indexed_media_paths.clear()
+        self.media_clusters = []
+        self.media_projection_key = None
+        self.projected_media_source = None
+        self.media_cluster_paths.clear()
+        self.media_hit_targets = []
+        self.expanded_media_group = frozenset()
+        self.selected_media_paths.clear()
+        self.selected_media_path = None
 
     @objc.python_method
     def _attach_map_window(self, window, view):
@@ -638,6 +681,8 @@ class AdventureMapController(NSObject):
             return has_tracks
         if action == "setTrackType:":
             return has_tracks and self.gpx_controller.track_mutations_enabled
+        if action == "assignToStage:":
+            return self.gpx_controller.can_assign_to_stage()
         if action == "invertTrackSelection:":
             return has_tracks
         if action == "saveSelectedTracksAs:":
@@ -679,7 +724,7 @@ class AdventureMapController(NSObject):
             zoom = int(saved_viewport["zoom"])
         else:
             extent = dict((info.get("metadata") or {}).get("extent_mercator") or {})
-            has_points = any(track.points() for track in tracks)
+            has_points = any(track_has_waypoints(track) for track in tracks)
             if extent and has_points and self.plot_view is not None:
                 bounds = self.plot_view.bounds()
                 extent = self.gpx_controller.fit_extent_to_aspect(
@@ -853,17 +898,14 @@ class AdventureMapController(NSObject):
         self.pending_slideshow_track_start = None
         self.pending_start_after_processing = False
         self.slideshow_launch_queued = False
-        self.startup_track_loading = False
-        self.startup_media_scan_deferred = False
-        self.startup_watcher_deferred = False
-        self.startup_post_track_work_pending = False
-        self.startup_pending_media_paths.clear()
+        self._reset_startup_map_priority()
         self.startup_media_extent_pending = False
         self._retire_full_gui()
         self.adventure_file = None
         self.adventure_payload = None
         self.control_file = None
         self.project_directory = Path(directory).resolve(strict=False)
+        self.control_rows = []
         self.adventure_name = filename_base(self.project_directory.name)
         self._prepare_gpx_document_context()
         self.overview_viewport = None
@@ -879,6 +921,8 @@ class AdventureMapController(NSObject):
             self.gpx_controller.tracks = []
             self.gpx_controller.next_nr = 1
             self.gpx_controller.document_ids_initialized = False
+            self.gpx_controller.initial_load_completion_notified = False
+            self.gpx_controller.on_initial_load_complete_callback = self._tracks_loaded
             self.gpx_controller.load_gpx_paths(gpx_paths, mark_dirty=False)
         else:
             self.startup_media_extent_pending = True
@@ -919,11 +963,7 @@ class AdventureMapController(NSObject):
                 return False
         self._reset_optional_enrichment()
         self._stop_media_watcher()
-        self.startup_track_loading = False
-        self.startup_media_scan_deferred = False
-        self.startup_watcher_deferred = False
-        self.startup_post_track_work_pending = False
-        self.startup_pending_media_paths.clear()
+        self._reset_startup_map_priority()
         self.startup_media_extent_pending = False
         loaded_payload = dict(record.payload)
         self.pending_slideshow_track_start = None
@@ -959,6 +999,8 @@ class AdventureMapController(NSObject):
         self.workspace_dirty_components.clear()
         self.recovery_dirty = False
         if self.adventure_file != record.path:
+            from cocoa_adventure_export import reset_adventure_export
+            reset_adventure_export(self)
             self._retire_full_gui()
         self.adventure_file = record.path
         self.overview_viewport = None
@@ -978,6 +1020,7 @@ class AdventureMapController(NSObject):
         self.demo_mode = bool(record.payload.get("guided_demo", False))
         self._remember_recent_adventure(record.path)
         self.control_file = self.project_directory / str(loaded_payload.get("control_file", ""))
+        self.control_rows = []
         self.temporary_control_model = not self.control_file.is_file()
         self.parameters = normalize_parameters(loaded_payload.get("parameters") or {})
         self.mutation_journal.clear()
@@ -990,6 +1033,9 @@ class AdventureMapController(NSObject):
                 else "unasked"
             )
         self.weather_consent = stored_consent
+        # Loading the new GPX applies its settings; do not schedule expensive
+        # recalculation of the outgoing document with the incoming settings.
+        self.gpx_controller.tracks = []
         self.gpx_controller.apply_project_parameters(self.parameters)
         self.gpx_controller.media_context = {
             "project_directory": str(self.project_directory),
@@ -1015,14 +1061,13 @@ class AdventureMapController(NSObject):
             self.pending_startup_gpx_path = gpx
             # Let AppKit paint the world map before parsing a large GPX file.
             NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-                0.12, self, "beginStartupGPXLoad:", None, False
+                0.12, self, "beginStartupGPXLoad:", self.startup_map_generation, False
             )
         else:
             self.startup_media_extent_pending = True
-            self._show_empty_world()
-        self._load_control_rows()
-        self._scan_project_media()
-        self._start_media_watcher()
+            self._load_control_rows()
+            self._scan_project_media()
+            self._start_media_watcher()
         if record.location_save_error:
             self._mark_adventure_component_changed("adventure")
             self._alert("The Adventure opened, but its new location could not be saved.",
@@ -1057,7 +1102,8 @@ class AdventureMapController(NSObject):
             if not future.done():
                 return
             timer.invalidate()
-            if generation != self.startup_map_generation or self.plot_view is None:
+            if (generation != self.startup_map_generation or not self.startup_track_loading
+                    or self.plot_view is None or self.map_state != "overview"):
                 return
             try:
                 extent = future.result()
@@ -1122,6 +1168,8 @@ class AdventureMapController(NSObject):
         return True
 
     def beginStartupGPXLoad_(self, _timer):
+        if _timer is not None and int(_timer.userInfo()) != self.startup_map_generation:
+            return
         gpx = self.pending_startup_gpx_path
         self.pending_startup_gpx_path = None
         if gpx is None or not Path(gpx).is_file():
@@ -1188,14 +1236,38 @@ class AdventureMapController(NSObject):
                 )
             )
         if self.startup_media_scan_deferred:
-            self.startup_media_scan_deferred = False
-            self.startup_post_track_work_pending = True
-            self._scan_project_media()
+            self.startup_map_deadline = time.monotonic() + 0.75
+            NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                0.05, self, "beginStartupFollowup:", self.startup_map_generation, True,
+            )
             return
         self._queue_derived_track_data()
         if self.startup_watcher_deferred:
             self.startup_watcher_deferred = False
             self._start_media_watcher()
+
+    @objc.python_method
+    def defer_startup_timing_offer(self):
+        return self.startup_map_deadline is not None
+
+    @objc.IBAction
+    def beginStartupFollowup_(self, timer):
+        if (int(timer.userInfo()) != self.startup_map_generation or self.startup_map_deadline is None
+                or not self.startup_media_scan_deferred):
+            timer.invalidate()
+            return
+        view = self.plot_view
+        targets = view.interactive_tile_target_keys if view is not None else set()
+        ready = bool(targets and targets <= view.interactive_tiles.keys())
+        if not ready and time.monotonic() < self.startup_map_deadline:
+            return
+        timer.invalidate()
+        self.startup_map_deadline = None
+        self.startup_media_scan_deferred = False
+        self.startup_post_track_work_pending = True
+        self._load_control_rows()
+        self._scan_project_media()
+        self.gpx_controller.offer_track_time_entry()
 
     @objc.python_method
     def _queue_derived_track_data(self):
@@ -1337,7 +1409,7 @@ class AdventureMapController(NSObject):
 
     @objc.python_method
     def _scan_project_media(self):
-        if self.startup_track_loading:
+        if self.startup_track_loading or self.startup_map_deadline is not None:
             self.startup_media_scan_deferred = True
             return
         generation = self.media_index_generation = self.media_index_generation + 1
@@ -1379,10 +1451,9 @@ class AdventureMapController(NSObject):
             except Exception as exc:
                 self._journal("Media index", f"Failed: {exc}")
                 return
-            available_paths = resolved_media_paths(self.media_items)
-            self.selected_media_paths.intersection_update(available_paths)
-            if self.selected_media_path not in available_paths:
-                self.selected_media_path = None
+            self.indexed_media_paths = resolved_media_paths(self.media_items)
+            if self.selected_media_paths:
+                self._match_media_selection_to_index(self.selected_media_paths, self.selected_media_path)
             if self.plot_view is not None:
                 self._apply_startup_media_extent(media_extent)
                 self.plot_view.setNeedsDisplay_(True)
@@ -1415,7 +1486,7 @@ class AdventureMapController(NSObject):
                 # Give AppKit one paint interval to install the media markers
                 # before lower-priority metadata and derived-data work starts.
                 NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-                    0.15, self, "finishPrioritizedStartupWork:", None, False
+                    0.15, self, "finishPrioritizedStartupWork:", self.startup_map_generation, False
                 )
                 return
             if pending:
@@ -1426,6 +1497,8 @@ class AdventureMapController(NSObject):
 
     @objc.IBAction
     def finishPrioritizedStartupWork_(self, _timer):
+        if _timer is not None and int(_timer.userInfo()) != self.startup_map_generation:
+            return
         self._finish_prioritized_startup_work()
 
     @objc.python_method
@@ -1903,29 +1976,12 @@ class AdventureMapController(NSObject):
         )
         if track is None:
             return None, set()
-        from gpx_processing import (
-            processed_track_data_fingerprint,
-            processed_track_geometry_fingerprint,
-            semantic_track_fingerprint,
-        )
-
-        processed = self.gpx_controller.display_processed_track(track)
-        cache_key = (track.nr, id(processed), track.processed_fingerprint)
-        identities = self.track_media_identity_cache.get(cache_key)
-        if identities is None:
-            identities = {
-                str(track.nr),
-                semantic_track_fingerprint(track.element),
-                processed_track_geometry_fingerprint(processed),
-                processed_track_data_fingerprint(processed),
-            }
-            self.track_media_identity_cache = {cache_key: identities}
-        return track, identities
+        return track, track.media_match_fingerprints | {str(track.nr)}
 
     @objc.python_method
     def _viewer_selected_media(self, path):
-        self.selected_media_path = Path(path).resolve(strict=False)
-        self.selected_media_paths = {self.selected_media_path}
+        path = Path(path)
+        self._match_media_selection_to_index((path,), path)
         if self.plot_view is not None:
             self.plot_view.setNeedsDisplay_(True)
 
@@ -1948,6 +2004,9 @@ class AdventureMapController(NSObject):
             rows.append(("Press h for help", 13.0))
         if self.missing_gpx_reference:
             rows.append((f"GPX file missing: {self.missing_gpx_reference}", 13.0))
+        notice = getattr(self, "track_flag_migration_notice", None)
+        if notice and notice[0] == self.adventure_file and time.monotonic() < notice[1]:
+            rows.append((notice[2], 13.0))
         if not rows:
             return
         available_width = max(
@@ -1976,10 +2035,26 @@ class AdventureMapController(NSObject):
             y = bounds.size.height - 34.0 - row * 22.0
             drawing_text.drawAtPoint_withAttributes_(NSMakePoint(x, y), attrs)
 
+    @objc.python_method
+    def show_track_flag_migration_notice(self, count):
+        subject = "1 previously hidden track is" if count == 1 else f"{count} previously hidden tracks are"
+        message = f"{subject} now shown but do not count." if count != 1 else f"{subject} now shown but does not count."
+        self.track_flag_migration_notice = (self.adventure_file, time.monotonic() + 15.0, message)
+        self._journal("Loading tracks", message)
+        self.redrawTrackFlagNotice_(None)
+        self.performSelector_withObject_afterDelay_("redrawTrackFlagNotice:", None, 15.0)
+
+    def redrawTrackFlagNotice_(self, _sender):
+        if self.plot_view is not None:
+            self.plot_view.setNeedsDisplay_(True)
+
     def drawWorkspaceOverlay_inView_bounds_(self, _sender, view, bounds):
         self._draw_guidance_overlay(view, bounds)
-        if not self.show_media_icons or not self.media_items:
+        if self.startup_media_scan_deferred or not self.show_media_icons or not self.media_items:
             self.media_clusters = []
+            self.media_projection_key = None
+            self.projected_media_source = None
+            self.media_cluster_paths.clear()
             self.media_hit_targets = []
             return
         metadata = view.plot_info.get("metadata") or {}
@@ -1995,17 +2070,22 @@ class AdventureMapController(NSObject):
                 map_rect.origin.x + (x - float(extent["min_x"])) / width * map_rect.size.width,
                 map_rect.origin.y + (y - float(extent["min_y"])) / height * map_rect.size.height,
             )
-        projected = []
-        for item in self.media_items:
-            if item.latitude is None or item.longitude is None:
-                continue
-            x, y = project(item)
-            if (
-                map_rect.origin.x - 48 <= x <= map_rect.origin.x + map_rect.size.width + 48
-                and map_rect.origin.y - 48 <= y <= map_rect.origin.y + map_rect.size.height + 48
-            ):
-                projected.append((item, x, y))
-        self.media_clusters = cluster_projected_media(projected, cell_size=36.0)
+        projection_key = (tuple(extent[k] for k in ("min_x", "max_x", "min_y", "max_y")),
+                          map_rect.origin.x, map_rect.origin.y, map_rect.size.width, map_rect.size.height)
+        if self.media_projection_key != projection_key or getattr(self, "projected_media_source", None) is not self.media_items:
+            projected = []
+            for item in self.media_items:
+                if item.latitude is None or item.longitude is None:
+                    continue
+                x, y = project(item)
+                if (map_rect.origin.x - 48 <= x <= map_rect.origin.x + map_rect.size.width + 48
+                        and map_rect.origin.y - 48 <= y <= map_rect.origin.y + map_rect.size.height + 48):
+                    projected.append((item, x, y))
+            self.media_clusters = cluster_projected_media(projected, cell_size=36.0)
+            self.media_cluster_paths = {id(cluster): {item.path for item in cluster.items}
+                                        for cluster in self.media_clusters}
+            self.media_projection_key = projection_key
+            self.projected_media_source = self.media_items
         self.media_hit_targets = []
         selected_track, selected_identities = self._selected_track_and_media_identities()
         selected_track_prominent = self.map_state == "track"
@@ -2033,9 +2113,8 @@ class AdventureMapController(NSObject):
         ]
         projected_track_length = 0.0
         if selected_track is not None:
-            processed = self.gpx_controller.display_processed_track(selected_track)
             pixels_per_meter = min(map_rect.size.width / width, map_rect.size.height / height)
-            projected_track_length = processed.length_km * 1000.0 * pixels_per_meter
+            projected_track_length = selected_track.metrics.get("length_km", 0.0) * 1000.0 * pixels_per_meter
         show_thumbnails = should_expand_media_thumbnails(
             selected_clusters,
             projected_track_length=projected_track_length,
@@ -2048,21 +2127,18 @@ class AdventureMapController(NSObject):
         ordered_clusters = sorted(
             self.media_clusters,
             key=lambda cluster: (
-                bool(resolved_media_paths(cluster.items) & self.selected_media_paths),
-                any(
-                    self.selected_media_path == item.path.resolve(strict=False)
-                    for item in cluster.items
-                ),
+                bool(self.media_cluster_paths[id(cluster)] & self.selected_media_paths),
+                self.selected_media_path in self.media_cluster_paths[id(cluster)],
             ),
         )
         for cluster in ordered_clusters:
-            cluster_paths = resolved_media_paths(cluster.items)
+            cluster_paths = self.media_cluster_paths[id(cluster)]
             cluster_selected = bool(cluster_paths & self.selected_media_paths)
             selected_item = next(
                 (
                     item
                     for item in cluster.items
-                    if self.selected_media_path == item.path.resolve(strict=False)
+                    if self.selected_media_path == item.path
                 ),
                 None,
             )
@@ -2073,9 +2149,11 @@ class AdventureMapController(NSObject):
                 for item in cluster.items:
                     item_x, item_y = project(item)
                     projected_items.append((item, item_x, item_y))
-                projected_items.sort(
-                    key=lambda value: self.selected_media_path == value[0].path.resolve(strict=False)
-                )
+                def thumbnail_priority(value):
+                    path = value[0].path
+                    return path in self.selected_media_paths, path == self.selected_media_path
+
+                projected_items.sort(key=thumbnail_priority)
                 drew_thumbnail = False
                 for item, item_x, item_y in projected_items:
                     image = view.request_photo_thumbnail(item.path)
@@ -2091,7 +2169,7 @@ class AdventureMapController(NSObject):
                     left = max(2.0, min(bounds.size.width - image_width - 2.0, item_x - image_width / 2.0))
                     bottom = max(2.0, min(bounds.size.height - image_height - 2.0, item_y + 12.0))
                     frame = NSMakeRect(left - 3.0, bottom - 3.0, image_width + 6.0, image_height + 6.0)
-                    item_path = item.path.resolve(strict=False)
+                    item_path = item.path
                     active = self.selected_media_path == item_path
                     (NSColor.systemBlueColor() if active else NSColor.whiteColor()).setFill()
                     NSBezierPath.fillRect_(frame)
@@ -2159,6 +2237,22 @@ class AdventureMapController(NSObject):
         if clicked_path is not None:
             return {Path(clicked_path).resolve(strict=False)}
         return resolved_media_paths(cluster.items)
+
+    @objc.python_method
+    def _match_media_selection_to_index(self, paths, primary):
+        matches = match_indexed_media_selection(paths, self.indexed_media_paths)
+        self.selected_media_paths = set(matches.values())
+        self.selected_media_path = matches.get(primary)
+
+    @objc.python_method
+    def apply_control_media_selection(self, controller, paths):
+        if (controller is not self.full_gui_controller or self.project_directory is None
+                or controller.current_project_dir != self.project_directory):
+            return
+        before = self.selected_media_paths, self.selected_media_path
+        self._match_media_selection_to_index(paths, paths[0] if paths else None)
+        if (self.selected_media_paths, self.selected_media_path) != before and self.plot_view is not None:
+            self.plot_view.setNeedsDisplay_(True)
 
     @objc.python_method
     def _select_media_target(self, target, *, additive=False):
@@ -2244,10 +2338,8 @@ class AdventureMapController(NSObject):
         selected = Path(selected_path).resolve(strict=False)
         if selected not in paths:
             paths.append(selected)
-        if self.media_viewer is None:
-            from cocoa_media_viewer import CocoaMediaViewer
-            self.media_viewer = CocoaMediaViewer.alloc().init()
-        return self.media_viewer.show_paths(
+        from cocoa_media_viewer import shared_media_viewer
+        return shared_media_viewer(self).show_paths(
             paths,
             paths.index(selected),
             selection_callback=self._viewer_selected_media,
@@ -2356,6 +2448,7 @@ class AdventureMapController(NSObject):
             self.plot_view.show_media_markers = self.show_media_icons
             if not self.show_media_icons:
                 self.media_clusters = []
+                self.media_projection_key = None
                 self.media_hit_targets = []
                 self.plot_view.photo_thumbnail_hit_targets = []
             self.plot_view.setNeedsDisplay_(True)
@@ -2477,7 +2570,6 @@ class AdventureMapController(NSObject):
         deleted = {int(value) for value in deleted_track_numbers}
         for number in deleted:
             self.track_viewports.pop(number, None)
-        self.track_media_identity_cache.clear()
         self.overview_viewport = None
         self.focused_track_nr = None
         self.selected_track_identity = ""
@@ -2709,7 +2801,7 @@ class AdventureMapController(NSObject):
 
     @objc.python_method
     def _start_media_watcher(self):
-        if self.startup_track_loading:
+        if self.startup_track_loading or self.startup_map_deadline is not None:
             self.startup_watcher_deferred = True
             return
         self._stop_media_watcher()
@@ -3127,7 +3219,7 @@ class AdventureMapController(NSObject):
         """Keep the temporary world track from becoming GPX document metadata."""
         controller = self.gpx_controller
         controller.project_name_fallback = str(self.adventure_name or "").strip()
-        has_real_tracks = any(track.points() for track in controller.tracks)
+        has_real_tracks = preserve_loaded_document and any(track_has_waypoints(track) for track in controller.tracks)
         if preserve_loaded_document and has_real_tracks:
             if controller.project_name.casefold() in {"", "untitled", "untitled adventure"}:
                 controller.project_name = controller.project_name_fallback
@@ -3387,6 +3479,13 @@ class AdventureMapController(NSObject):
             component = str(getattr(mutation, "component", "workspace"))
             self.mutation_journal.record(component, MutationKind.ADVENTURE)
         self._mark_adventure_component_changed(component)
+        if isinstance(mutation, WorkspaceMutation) and mutation.kind == MutationKind.METADATA:
+            self.refresh_workspace_track_presentation()
+
+    @objc.python_method
+    def refresh_workspace_track_presentation(self):
+        if self.full_gui_controller is not None:
+            self.full_gui_controller.refresh_control_track_visibility()
 
     def adventureComponentDidChange_(self, component):
         """Compatibility entry point for callers not yet mutation-aware."""
@@ -3458,7 +3557,8 @@ class AdventureMapController(NSObject):
         self.workspace_autosave_in_progress = True
         self._set_background_progress("workspace-save", "Saving Adventure", 0, 1)
         self.workspace_autosave_future = self.executor.submit(
-            _write_gpx_checkpoint, gpx_path, saved_root
+            _write_gpx_checkpoint, gpx_path, saved_root,
+            self._saved_track_flag_updates(mutation_generation, gpx_path)
         )
         self.workspace_autosave_poll_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
             0.05, self, "pollWorkspaceAutosave:", None, True
@@ -3470,6 +3570,22 @@ class AdventureMapController(NSObject):
         if self.workspace_autosave_future is None or not self.workspace_autosave_future.done():
             return
         self._finish_background_gpx_checkpoint()
+
+    @objc.python_method
+    def _saved_track_flag_updates(self, generation, gpx_path):
+        changes = [item for item in self.mutation_journal.pending(through_generation=generation)
+                   if item.component == "gpx"]
+        if any(item.kind != MutationKind.VISIBILITY for item in changes):
+            return None  # The normal derived-data refresh handles other edits.
+        if getattr(self.gpx_controller, "track_flags_need_save", False):
+            identities = {track.nr for track in self.gpx_controller.tracks}
+        elif changes:
+            identities = {identity for item in changes for identity in item.track_numbers}
+        else:
+            return None
+        base = str((self.adventure_payload or {}).get("track_map_base") or filename_base(self.adventure_name))
+        return (Path(gpx_path).parent / "trackimages" / f"{base}-summary.json",
+                {track.nr: (track.hidden, track.count) for track in self.gpx_controller.tracks if track.nr in identities})
 
     @objc.python_method
     def _checkpoint_adventure_payload(self, gpx_path, identity):
@@ -3519,6 +3635,7 @@ class AdventureMapController(NSObject):
             if not has_new_gpx_change:
                 self.workspace_dirty_components.discard("gpx")
                 self.gpx_controller.dirty = False
+                self.gpx_controller.track_flags_need_save = False
                 self.gpx_controller.set_output_path(path)
                 self.gpx_controller.schedule_saved_metrics_cache(
                     path, context["root"]
@@ -3558,16 +3675,17 @@ class AdventureMapController(NSObject):
         managed_path = self.project_directory / (stored or f"{filename_base(self.adventure_name)}.gpx")
         if Path(path).resolve(strict=False) != managed_path.resolve(strict=False):
             return None
-        if editor.dirty or "gpx" in self.workspace_dirty_components:
+        save_migrated_flags = getattr(editor, "track_flags_need_save", False)
+        if editor.dirty or "gpx" in self.workspace_dirty_components or save_migrated_flags:
             try:
                 editor.backup_existing_file(managed_path)
             except OSError as exc:
                 self._alert("Could not save the tracks.", str(exc))
                 return False
-        return self._flush_workspace_autosave(show_errors=True)
+        return self._flush_workspace_autosave(show_errors=True, save_gpx=save_migrated_flags)
 
     @objc.python_method
-    def _flush_workspace_autosave(self, *, show_errors=True, force=False):
+    def _flush_workspace_autosave(self, *, show_errors=True, force=False, save_gpx=False):
         if self.workspace_autosave_future is not None:
             if not (show_errors or force):
                 return False
@@ -3581,6 +3699,8 @@ class AdventureMapController(NSObject):
         if self.project_directory is None or self.adventure_file is None:
             return not self.workspace_dirty_components
         components = set(self.workspace_dirty_components)
+        if save_gpx:
+            components.add("gpx")
         if force:
             components.update({"control", "adventure"})
             if self.gpx_controller.dirty or (
@@ -3667,6 +3787,7 @@ class AdventureMapController(NSObject):
                     gpx_path = self.project_directory / (
                         stored_gpx_name or f"{filename_base(self.adventure_name)}.gpx"
                     )
+                    presentation = AdventureMapController._saved_track_flag_updates(self, mutation_generation, gpx_path)
                     if force:
                         self.gpx_controller.save_to_path(gpx_path)
                     else:
@@ -3676,11 +3797,14 @@ class AdventureMapController(NSObject):
                         )
                         self.gpx_controller.set_output_path(gpx_path)
                         self.gpx_controller.dirty = False
+                        self.gpx_controller.track_flags_need_save = False
                         self.gpx_controller.set_status(
                             f"Auto-saved {len(self.gpx_controller.tracks)} track(s) to {gpx_path}."
                         )
                     saved_components.add("gpx")
                     gpx_saved = True
+                    if presentation:
+                        self.executor.submit(_refresh_workspace_track_flags, gpx_path, presentation)
                 except OSError as exc:
                     failures.append(f"GPX file: {exc}")
 
@@ -4596,6 +4720,10 @@ class AdventureMapController(NSObject):
         self.gpx_controller.renumberTracks_(None)
 
     @objc.IBAction
+    def assignToStage_(self, _sender):
+        self.gpx_controller.assignToStage_(None)
+
+    @objc.IBAction
     def setTrackType_(self, _sender):
         self.gpx_controller.setTrackType_(None)
 
@@ -4769,7 +4897,44 @@ class AdventureMapController(NSObject):
 
     @objc.IBAction
     def exportPDFSummary_(self, _sender):
-        self.gpx_controller.open_pdf_summary_window()
+        self._show_adventure_export()
+
+    @objc.python_method
+    def _show_adventure_export(self):
+        from cocoa_adventure_export import show_adventure_export
+        from photo_report import PhotoReportSource
+
+        if self.project_directory is None:
+            self._alert("Open an Adventure before exporting.")
+            return
+        path = self._synchronize_control_file_from_full_gui()
+        module = _main_gui_module()
+        full = self.full_gui_controller
+        payload = self.adventure_payload or {}
+        gpx_name = str(payload.get("gpx_file") or "")
+        base = str(payload.get("track_map_base") or filename_base(self.adventure_name))
+        tracks = () if self.startup_track_loading else tuple(
+            {"internal_id": track.nr, "track_name": track.name,
+             "stage_number": track.stage_number, "hidden": track.hidden}
+            for track in self.gpx_controller.tracks)
+        name = self.adventure_name or self.project_directory.name
+        source = None
+        if path is not None and path.is_file():
+            source = PhotoReportSource(self.project_directory, path, name, self.parameters.get("pdf.language", "en"),
+                self.parameters.get("pdf.document_dpi", 200), frozenset(module.IMAGE_EXTENSIONS),
+                full.photo_report_control_lines(path) if full is not None else None, tracks,
+                self.project_directory / "trackimages" / f"{base}-summary.json" if base else None,
+                self.project_directory / gpx_name if gpx_name else None, True)
+
+        def weather():
+            if self.weather_consent == "unasked":
+                self._request_initial_weather_choice(purpose="report checkpoints")
+
+        show_adventure_export(self, self.project_directory, name,
+                              editor=self.gpx_controller if tracks or gpx_name or self.startup_track_loading else None,
+                              parameters=self.parameters, settings=self.open_shared_settings, source=source,
+                              parse_row=module.parse_slideshow_control_line,
+                              weather=weather)
 
     @objc.IBAction
     def showControlDirectiveHelp_(self, _sender):
@@ -4987,7 +5152,7 @@ class AdventureMapController(NSObject):
                 "Option-Arrows Pan the map by 20 percent\n"
                 "u            Clear the current map selection\n"
                 "d            Show or hide track start/end markers\n"
-                "n            Show or hide track numbers in the overview\n"
+                "n            Show or hide Sort Order labels in the overview\n"
                 "m            Start a marked range at the current point\n"
                 "M (Shift-M)  Swap the square marker and round cursor\n"
                 "Delete       Delete the marked range or, on a track map, the current waypoint\n"
@@ -5021,6 +5186,8 @@ class AdventureMapController(NSObject):
 
     @objc.python_method
     def _retire_full_gui(self):
+        if getattr(self, "media_viewer", None) is not None:
+            self.media_viewer.reset()
         controller = self.full_gui_controller
         if controller is None:
             return
@@ -5031,11 +5198,18 @@ class AdventureMapController(NSObject):
     @objc.python_method
     def discardGuidedDemoWorkspace(self):
         """Return to an empty map without retaining references to demo files."""
+        from cocoa_adventure_export import reset_adventure_export
+        reset_adventure_export(self)
         self._stop_media_watcher()
         self._reset_optional_enrichment()
         self.cancel_event.set()
         self.processing_generation += 1
         self.media_index_generation += 1
+        self.startup_map_generation += 1
+        self.startup_map_deadline = None
+        self.startup_track_loading = self.startup_media_scan_deferred = False
+        self.startup_watcher_deferred = self.startup_post_track_work_pending = False
+        self.startup_pending_media_paths.clear()
         self.processing_active = False
         self.background_progress.clear()
         if self.workspace_autosave_timer is not None:
@@ -5059,6 +5233,7 @@ class AdventureMapController(NSObject):
         self.pending_media.clear()
         self.pending_control_media.clear()
         self.media_items = []
+        self.indexed_media_paths.clear()
         self.selected_media_paths.clear()
         self.selected_media_path = None
         self.control_rows = []
@@ -5258,6 +5433,8 @@ class AdventureMapController(NSObject):
 
     @objc.python_method
     def shutdown(self):
+        from cocoa_adventure_export import reset_adventure_export
+        reset_adventure_export(self)
         discard = bool(getattr(self, "discard_workspace_on_quit", False))
         network_availability.remove_listener(self._network_state_changed)
         self._reset_optional_enrichment()
@@ -5394,7 +5571,7 @@ def build_adventure_map_menu(controller):
 
     adventure_menu = add_menu(main_menu, "Adventure")
     adventure_menu.addItem_(menu_item("Adventure Properties…", "showAdventureProperties:", controller))
-    adventure_menu.addItem_(menu_item("PDF Summary…", "exportPDFSummary:", controller))
+    adventure_menu.addItem_(menu_item("Diary Export…", "exportPDFSummary:", controller))
     adventure_menu.addItem_(menu_item("Advanced Interface", "openAdventureGUI:", controller, "g", NSEventModifierFlagCommand))
     adventure_menu.addItem_(NSMenuItem.separatorItem())
     adventure_menu.addItem_(menu_item("Show Adventure Overview", "showAdventureOverview:", controller, "0", NSEventModifierFlagCommand))
@@ -5411,6 +5588,7 @@ def build_adventure_map_menu(controller):
         ("Find Missing Timestamps…", "findMissingTimestamps:"),
         ("Rebuild Route Times from Media…", "rebuildRouteTimesFromMedia:"),
         ("Renumber…", "renumberTracks:"),
+        ("Assign to Stage…", "assignToStage:"),
         ("Set Track Type…", "setTrackType:"),
         ("Select Tracks by Type…", "selectTracksByType:"),
         ("Invert Selection", "invertTrackSelection:"),

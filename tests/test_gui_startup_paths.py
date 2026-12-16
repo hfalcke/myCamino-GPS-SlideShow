@@ -442,7 +442,6 @@ class GUIStartupPathTests(unittest.TestCase):
         plot_view = object()
         controller = SimpleNamespace(
             track_viewports={2: {"extent": "old"}, 3: {"extent": "keep"}},
-            track_media_identity_cache={"old": "value"},
             overview_viewport={"extent": "old overview"},
             focused_track_nr=2,
             selected_track_identity="2",
@@ -454,7 +453,6 @@ class GUIStartupPathTests(unittest.TestCase):
 
         self.assertNotIn(2, controller.track_viewports)
         self.assertIn(3, controller.track_viewports)
-        self.assertEqual(controller.track_media_identity_cache, {})
         self.assertIsNone(controller.overview_viewport)
         self.assertIsNone(controller.focused_track_nr)
         controller.show_workspace_overview.assert_called_once_with(
@@ -843,6 +841,34 @@ class GUIStartupPathTests(unittest.TestCase):
         controller.queue_media_processing.assert_called_once_with([media])
         controller._start_media_watcher.assert_called_once_with()
         self.assertFalse(controller.startup_watcher_deferred)
+
+    def test_control_and_media_wait_for_background_or_bounded_fallback(self):
+        key = (6, 12, 15)
+        for tiles, now in (({}, 9.0), ({key: object()}, 8.5)):
+            with self.subTest(tiles=bool(tiles)):
+                controller = SimpleNamespace(startup_map_generation=3, startup_map_deadline=9.0,
+                    startup_media_scan_deferred=True, _load_control_rows=Mock(), _scan_project_media=Mock(),
+                    gpx_controller=SimpleNamespace(offer_track_time_entry=Mock()),
+                    plot_view=SimpleNamespace(interactive_tile_target_keys={key}, interactive_tiles=tiles))
+                timer = Mock(userInfo=Mock(return_value=3))
+                with patch("cocoa_adventure_map.time.monotonic", return_value=8.0):
+                    if not tiles:
+                        AdventureMapController.beginStartupFollowup_.callable(controller, timer)
+                        controller._load_control_rows.assert_not_called()
+                with patch("cocoa_adventure_map.time.monotonic", return_value=now):
+                    AdventureMapController.beginStartupFollowup_.callable(controller, timer)
+                controller._load_control_rows.assert_called_once()
+                controller._scan_project_media.assert_called_once()
+                controller.gpx_controller.offer_track_time_entry.assert_called_once()
+                self.assertIsNone(controller.startup_map_deadline)
+
+    def test_superseded_startup_timer_does_not_touch_the_new_adventure(self):
+        controller = SimpleNamespace(startup_map_generation=4, startup_map_deadline=9.0,
+                                     _load_control_rows=Mock())
+        timer = Mock(userInfo=Mock(return_value=3))
+        AdventureMapController.beginStartupFollowup_.callable(controller, timer)
+        timer.invalidate.assert_called_once()
+        controller._load_control_rows.assert_not_called()
 
     def test_adventure_map_does_not_terminate_while_recovery_prompt_closes(self):
         delegate = AdventureMapAppDelegate.alloc().initWithProjectDirectory_projectFile_(

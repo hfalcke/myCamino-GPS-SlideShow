@@ -20,6 +20,32 @@ def editor_extension(element, create=False):
     return ET.SubElement(extensions, "mycamino_gpx_editor") if node is None and create else node
 
 
+def track_flags(element):
+    """Return (hidden, count) with the old Show-off meaning migrated to Count."""
+    node = editor_extension(element)
+    if node is None:
+        return False, True
+    old_hidden = (node.get("hidden") or next(
+        (child.text for child in node if child.tag.rsplit("}", 1)[-1] == "hidden"), None
+    ) or node.text or "").strip().casefold() in {"yes", "true", "1", "hidden"}
+    count = node.get("count")
+    return (False, not old_hidden) if count is None else (
+        old_hidden, count.strip().casefold() not in {"no", "false", "0"}
+    )
+
+
+def store_track_flags(element, *, hidden, count):
+    node = editor_extension(element, create=True)
+    node.set("hidden", "yes" if hidden else "no")
+    node.set("count", "yes" if count else "no")
+
+
+def track_contributes(track):
+    if isinstance(track, dict):
+        return not track.get("hidden", False) and track.get("count", True)
+    return not track.hidden and getattr(track, "count", True)
+
+
 def positive_number(value):
     try:
         number = int(value)
@@ -148,12 +174,13 @@ def alphabetic_suffix(index):
     return result
 
 
-def track_ids(tracks):
+def track_ids(tracks, *, stage_overrides=None):
     groups = defaultdict(list)
     identities = {}
+    overrides = stage_overrides or {}
     for track in sorted(tracks, key=lambda item: (track_number(item.element, item.nr) is None,
                         track_number(item.element, item.nr) or 0, item.nr)):
-        stage = stage_number(track.element, track.nr)
+        stage = overrides[track.nr] if track.nr in overrides else stage_number(track.element, track.nr)
         if stage is None:
             identities[track.nr] = ""
         else:
@@ -163,13 +190,14 @@ def track_ids(tracks):
     return identities
 
 
-def report_stage_title(track, tracks, ids=None):
-    stage = stage_number(track.element, track.nr)
-    if stage is None:
-        number = track_number(track.element, track.nr)
-        return f"Track {number}: {track.name}" if number is not None else track.name
-    identity = (ids or track_ids(tracks))[track.nr]
-    return f"Track {identity}: {track.name}"
+def report_track_id(stage, identity):
+    """The exported number is the stage-based Track ID, never the order number."""
+    return (identity or str(stage)) if stage is not None else ""
+
+
+def report_stage_title(name, stage, identity, *, label="Track"):
+    number = report_track_id(stage, identity)
+    return f"{label} {number}: {name}" if number else name
 
 
 def track_color(track, parameters=None):
@@ -187,6 +215,17 @@ class NumberingProposal:
     action: str = "assign"
 
 
+def stage_assignment_proposal(tracks, selected, stage):
+    """Assign one shared number; report label changes across the whole document."""
+    if type(stage) is not int or stage < 1:
+        raise ValueError("Enter a positive whole number for the Stage.")
+    selected = set(selected)
+    changes = tuple((track.nr, stage) for track in tracks
+                    if track.nr in selected and track.stage_number != stage)
+    proposal = NumberingProposal("stage", changes, stage)
+    return proposal, track_ids(tracks), track_ids(tracks, stage_overrides=dict(changes))
+
+
 def apply_numbering_proposal(tracks, proposal):
     by_id = {track.nr: track for track in tracks}
     for identity, number in proposal.changes:
@@ -201,7 +240,7 @@ def numbering_proposal(tracks, selected=(), *, mode="track", scope="selected",
                        include_hidden=True, start=None, action="assign"):
     if (action not in {"assign", "clear"} or mode not in {"track", "stage", "both"}
             or (mode == "both" and action != "clear") or scope not in {"selected", "all"}):
-        raise ValueError("Choose track or stage numbers and Selected or All.")
+        raise ValueError("Choose Sort Order or Stage Number and Selected or All.")
     selected = set(selected)
     participating = [item for item in tracks if (scope == "all" or item.nr in selected)
                      and (include_hidden or not item.hidden)]

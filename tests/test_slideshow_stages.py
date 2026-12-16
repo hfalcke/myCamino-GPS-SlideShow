@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from slideshow_stages import (assign_media, attached_media_points, bounded_media_extent, build_stage_groups,
+from slideshow_stages import (assign_media, attached_media_points, bounded_media_extent, build_stage_groups, control_track_owners,
                               filter_hidden_track_lines, parse_track_context,
                               prepare_media_assignment, stage_blocks, stage_statistics, timestamp, track_context_line)
 
@@ -20,6 +20,24 @@ def medium(time, latitude=None, longitude=None, **values):
 
 
 class StagePlanningTests(unittest.TestCase):
+    def test_hidden_and_explicitly_disabled_media_do_not_leak_into_visible_member(self):
+        lines = ["#Map: shared.png", track_context_line(1), "#Datum: Sonntag, 31.05.2020", "visible.jpg",
+                 track_context_line(2), "#Datum: Montag, 01.06.2020", "hidden.jpg", "# mute.jpg",
+                 "# " + track_context_line(3), "disabled-context.jpg",
+                 track_context_line(4), "#Datum: Samstag, 04.07.2020", "visible-again.jpg"]
+        tracks = [track(1, 7), track(2, 7, hidden=True), track(3, 7), track(4, 7)]
+        owners = list(control_track_owners(lines))
+        self.assertEqual([owners[index] for index in (3, 6, 7, 9, 12)], [1, 2, 2, 3, 4])
+        filtered = filter_hidden_track_lines(lines, tracks)
+        self.assertEqual(len(filtered), len(lines))
+        self.assertNotIn(lines[5], filtered)
+        self.assertEqual([line for line in filtered if not line.startswith("#")], ["visible.jpg", "visible-again.jpg"])
+        included = filter_hidden_track_lines(lines, tracks, include_hidden=True)
+        self.assertIn("hidden.jpg", included)
+        self.assertIn("# mute.jpg", included)
+        self.assertNotIn("disabled-context.jpg", included)
+        self.assertIn(lines[11], filtered)
+
     def test_blocks_preserve_rows_not_identity_numbers_or_dates(self):
         groups = build_stage_groups([track(9, 7), track(2, 7), track(8, 8), track(3, 7)])
         blocks = stage_blocks(groups)

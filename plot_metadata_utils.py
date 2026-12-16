@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 import tempfile
-from datetime import datetime
+from datetime import date, datetime
 from math import atan, degrees, exp, isfinite, log, pi, radians, tan
 from pathlib import Path
 from filename_matching import filename_comparison_key
@@ -383,6 +383,76 @@ def parse_photo_datetime(value):
     if not isinstance(value, str):
         raise TypeError("datetime_iso must be a string")
     return datetime.fromisoformat(value)
+
+
+def read_media_viewer_sidecar(path):
+    """Read only a sidecar belonging to this medium, allowing partial metadata."""
+    try:
+        try:
+            payload = read_photo_metadata(media_sidecar_path(path))
+        except FileNotFoundError:
+            payload = read_photo_metadata(legacy_media_sidecar_path(path))
+    except (OSError, ValueError, UnicodeError):
+        return {}
+    return payload if media_sidecar_matches_media(payload, path) else {}
+
+
+def media_viewer_capture(payload):
+    value = payload.get("datetime_iso")
+    if isinstance(value, str):
+        value = value.strip()
+        try:
+            return date.fromisoformat(value).strftime("%d.%m.%Y"), None
+        except ValueError:
+            try:
+                when = parse_photo_datetime(value).astimezone()
+                return when.strftime("%d.%m.%Y %H:%M"), when
+            except (OSError, OverflowError, ValueError):
+                pass
+
+    return "", None
+
+
+def media_viewer_place(payload):
+    from gpx_pdf_details import compact_place_name
+    place_payload = payload if isinstance(payload.get("place"), str) else {**payload, "place": ""}
+    return " ".join(compact_place_name(place_payload).split())
+
+
+def format_media_viewer_title(prefix, media_path, index, total, capture="", place=""):
+    path = Path(media_path)
+    if not capture and not place:
+        return f"{prefix} {index + 1}/{total} - {path.name}"
+    return " \N{MIDDLE DOT} ".join(part for part in (f"{prefix} {index + 1}/{total}", path.name, capture, place) if part)
+
+
+def media_viewer_title(prefix, media_path, index, total):
+    payload = read_media_viewer_sidecar(media_path)
+    capture, _ = media_viewer_capture(payload)
+    return format_media_viewer_title(prefix, media_path, index, total, capture, media_viewer_place(payload))
+
+
+def compact_weather_summary(metadata):
+    """Format the saved weather values without fetching missing information."""
+    weather = metadata.get("weather") if isinstance(metadata, dict) else None
+    values = weather.get("values") if isinstance(weather, dict) else None
+    if not isinstance(values, dict):
+        return ""
+    formats = (
+        ("temperature_2m", "{:.1f} \N{DEGREE SIGN}C"),
+        ("relative_humidity_2m", "RH {:.0f}%"),
+        ("wind_speed_10m", "wind {:.1f} km/h"),
+        ("precipitation", "rain {:.1f} mm"),
+        ("pressure_msl", "{:.0f} hPa"),
+        ("cloud_cover", "cloud {:.0f}%"),
+    )
+    fields = []
+    for key, pattern in formats:
+        try:
+            fields.append(pattern.format(float(values.get(key))))
+        except (ValueError, TypeError):
+            continue
+    return " \N{MIDDLE DOT} ".join(fields)
 
 
 def build_coordinate_point(lat, lon):

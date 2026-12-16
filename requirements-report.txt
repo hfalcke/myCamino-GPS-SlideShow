@@ -1,0 +1,2 @@
+# Optional for source launches; required for packaged Word export.
+python-docx==1.2.0

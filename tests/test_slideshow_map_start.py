@@ -98,7 +98,7 @@ class SlideshowMapStartTests(unittest.TestCase):
         app.music_controller, app.narration_controller = Mock(), Mock()
         dates = {"early.jpg": "2024-07-16T09:00:00Z", "before.jpg": "2024-07-15T08:30:00Z",
                  "next.jpg": "2024-07-15T09:30:00Z"}
-        app._time_lapse_media_datetime = lambda entry, *_args: datetime.fromisoformat(dates[entry.source_name])
+        app._time_lapse_media_datetime = lambda entry, *_args, **_kwargs: datetime.fromisoformat(dates[entry.source_name])
         return app
 
     def test_standard_starts_at_next_authored_media_and_reconstructs_skipped_state(self):

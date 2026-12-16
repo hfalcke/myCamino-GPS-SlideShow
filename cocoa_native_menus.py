@@ -46,7 +46,7 @@ def register_owned_windows(owner, seen=None):
                 if isinstance(window, NSWindow):
                     register(window, f"auxiliary:{id(window)}")
     for name in ("gpx_controller", "gpx_editor_controller", "full_gui_controller", "settings_controller",
-                 "parameter_editor_controller", "media_viewer", "demo_coordinator"):
+                 "parameter_editor_controller", "media_viewer", "demo_coordinator", "adventure_export_controller"):
         child = fields.get(name)
         if child is not None:
             register_owned_windows(child, seen)
@@ -103,7 +103,7 @@ def observe_window_lifecycle():
 
 
 MENU_HELP = {
-    "PDF Summary…": "Create a printable track summary, with optional maps and elevation profiles.",
+    "Diary Export…": "Export maps, statistics and photos as PDF or Word. Create a Word diary and include its text and pictures in the report.",
     "Adventure Properties…": "Change the Adventure name, description and title image.",
     "Advanced Interface": "Open the detailed workflow controls and project status.",
     "Track Table & Editor": "Select, order and edit the Adventure's tracks.",

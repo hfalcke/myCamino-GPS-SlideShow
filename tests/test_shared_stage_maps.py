@@ -76,7 +76,7 @@ class SharedStageMapTests(unittest.TestCase):
         options = {**self.options, "image_size": (640, 360)}
         with patch("gpx_tracks_table.add_headless_basemap", side_effect=lambda _cx, ax, **_kwargs: ax.set_facecolor("#d9eef5")) as tiles, \
              patch("gpx_tracks_table.basemap_provider", return_value="test"), \
-             patch("gpx_tracks_table.configure_contextily_cache"):
+             patch("gpx_tracks_table.DEFAULT_TILE_CACHE_DIR", self.directory / "tiles"):
             paths = render_stage_map_specs([self.spec], self.directory / "Trip.lst", options)
         self.assertEqual(tiles.call_count, 2)
         for path in paths:
@@ -118,6 +118,32 @@ class SharedStageMapTests(unittest.TestCase):
         changed["tracks"][1]["stage_number"] = 8
         self.assertEqual(len(slideshow_dependency_issues(text, self.directory, changed)["maps"]), 2)
 
+    def test_count_and_visibility_reuse_covered_stage_backgrounds(self):
+        covered = {"min_x": 10, "max_x": 80, "min_y": 5, "max_y": 45}
+        for row in self.members:
+            row.update(count=True, track_extent_mercator=covered)
+        with patch("gpx_tracks_table.render_track_plot", side_effect=self.fake_render):
+            paths = render_stage_map_specs([self.spec], self.directory / "Trip.lst", self.options)
+        text = "#Map: stage-group.png\n" + track_context_line(7) + "\n" + track_context_line(12)
+        current = copy.deepcopy(self.members)
+        current[0]["count"] = False
+        current[1]["hidden"] = True
+        self.assertEqual(slideshow_dependency_issues(text, self.directory, {"tracks": current})["maps"], [])
+        spec = {**self.spec, "members": current[:1], "all_members": current,
+                "statistics": stage_statistics(current)}
+        with patch("gpx_tracks_table.render_track_plot", side_effect=AssertionError("No maps should render")):
+            self.assertEqual(render_stage_map_specs([spec], self.directory / "Trip.lst", self.options), [])
+        metadata = json.loads(paths[0].with_suffix(".json").read_text())
+        self.assertEqual(metadata["stage_statistics"]["track_length_km"], 0)
+        self.assertEqual(metadata["overlay_count_tracks"], [False])
+        current[1]["hidden"] = False
+        self.assertEqual(slideshow_dependency_issues(text, self.directory, {"tracks": current})["maps"], [])
+        loaded = load_shared_stage_members(metadata, self.directory, current, include_hidden=False)
+        self.assertEqual(loaded["overlay_track_internal_ids"], [7, 12])
+        self.assertEqual(loaded["overlay_count_tracks"], [False, True])
+        current[1]["track_extent_mercator"] = {**covered, "max_x": 110}
+        self.assertEqual(len(slideshow_dependency_issues(text, self.directory, {"tracks": current})["maps"]), 2)
+
     def test_outside_cap_media_does_not_invalidate_background(self):
         metadata = {"route_only_extent_mercator": {"min_x": 0, "max_x": 100, "min_y": 0, "max_y": 50}}
         changed = {**self.spec, "extent_media": [{"lat": 50, "lon": 6}]}
@@ -156,7 +182,9 @@ class SharedStageMapTests(unittest.TestCase):
         self.assertEqual(filtered["overlay_excluded_tracks"], [False, True])
         self.assertEqual(filtered["overview_dynamic_labels"], [{"internal_id": 7}])
         self.assertEqual(metadata["overview_dynamic_labels"], [{"internal_id": 7}, {"internal_id": 12}])
-        self.assertIs(overview_hidden_track_policy(metadata, rows, True), metadata)
+        shown = overview_hidden_track_policy(metadata, rows, True)
+        self.assertEqual(shown["overlay_excluded_tracks"], [False, False])
+        self.assertEqual(shown["overlay_hidden_tracks"], [False, True])
 
     def test_compact_stage_manifest_and_repeated_stage_preview(self):
         tracks = []

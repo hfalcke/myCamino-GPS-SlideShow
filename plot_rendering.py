@@ -35,13 +35,17 @@ def new_figure(*args, **kwargs):
 
 def add_headless_basemap(contextily, ax, *, source, **kwargs):
     """Avoid Contextily's attribution helper, which calls global pyplot.draw()."""
-    from matplotlib import patheffects
-
     attribution = kwargs.pop("attribution", None)
     font_size = kwargs.pop("attribution_size", 8)
     if attribution is None:
         attribution = source.get("attribution", "") if hasattr(source, "get") else ""
     contextily.add_basemap(ax, source=source, attribution=False, **kwargs)
+    draw_basemap_attribution(ax, attribution, font_size)
+
+
+def draw_basemap_attribution(ax, attribution, font_size=8):
+    from matplotlib import patheffects
+
     if attribution:
         ax.figure.canvas.draw()
         text = ax.text(

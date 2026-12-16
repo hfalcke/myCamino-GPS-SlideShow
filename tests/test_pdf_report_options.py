@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from adventure_parameters import default_parameters
+from adventure_parameters import default_parameters, normalize_parameters
 from GPXEditor import GPXEditorController, NSControlStateValueOn, NSMakeRect
 from gpx_pdf_details import PDFMediaIndex
 from gpx_pdf_enrichment import enrich_checkpoints
@@ -19,10 +19,18 @@ from test_plot_rendering import map_renderer
 
 class PDFReportOptionsTests(unittest.TestCase):
     def test_dialog_initial_values_follow_settings_and_fit_above_footer(self):
+        labels = {}
+
         def control(*_args, **_kwargs):
             view = Mock()
             view.state.return_value = 0
             view.setState_.side_effect = lambda state: setattr(view.state, "return_value", state)
+            return view
+
+        def make_label(text, *_args):
+            view = control()
+            view.cell.return_value.cellSize.return_value = SimpleNamespace(height=15)
+            labels[text] = view
             return view
 
         parameters = default_parameters()
@@ -32,7 +40,7 @@ class PDFReportOptionsTests(unittest.TestCase):
             project_parameters=parameters,
             columns=[("stage", "Stage", 62, True), ("track_id", "Track ID", 76, False),
                      ("name", "Name", 100, True)],
-            make_label=control, configure_symbol_button=Mock(), default_pdf_path=lambda: Path("Report.pdf"),
+            make_label=make_label, configure_symbol_button=Mock(), default_pdf_path=lambda: Path("Report.pdf"),
             register_auxiliary_window=Mock(),
         )
         controller.update_pdf_checkpoint_controls = lambda: GPXEditorController.update_pdf_checkpoint_controls(controller)
@@ -42,7 +50,7 @@ class PDFReportOptionsTests(unittest.TestCase):
              patch("GPXEditor.NSButton") as buttons, patch("GPXEditor.NSPopUpButton") as popups, \
              patch("GPXEditor.GPXEditorPdfSummaryWindowDelegate"), \
              patch("GPXEditor.make_liquid_glass_button", side_effect=control), \
-             patch("GPXEditor.apply_liquid_glass_button_style"):
+             patch("GPXEditor.apply_liquid_glass_button_style"), patch("GPXEditor.NSProgressIndicator"):
             fields.alloc.return_value.initWithFrame_.side_effect = control
             buttons.alloc.return_value.initWithFrame_.side_effect = control
             popups.alloc.return_value.initWithFrame_pullsDown_.side_effect = control
@@ -51,14 +59,34 @@ class PDFReportOptionsTests(unittest.TestCase):
             window = windows.alloc.return_value.initWithContentRect_styleMask_backing_defer_.return_value
             window.contentView.return_value.bounds.return_value = NSMakeRect(0, 0, 820, 650)
             GPXEditorController.build_pdf_summary_window(controller)
+            window.setTitle_.assert_called_once_with("Export")
+            controller.pdf_summary_format_menu.addItemsWithTitles_.assert_called_once_with(["PDF (.pdf)", "Word (.docx)"])
+            controller.pdf_summary_format_menu.setAction_.assert_called_once_with("reportFormatChanged:")
             minimum = windows.alloc.return_value.initWithContentRect_styleMask_backing_defer_.return_value.setContentMinSize_.call_args.args[0]
             scroll.setHasVerticalScroller_.assert_called_once_with(True)
             self.assertEqual(minimum.height, 620)
-            self.assertEqual(controller.pdf_summary_status_label.setFrame_.call_args.args[0].origin.y, 57)
+            self.assertEqual(controller.pdf_summary_status_label.setFrame_.call_args.args[0].origin.y, 79)
+            self.assertEqual(controller.pdf_summary_progress_bar.setFrame_.call_args.args[0].origin.y, 55)
             self.assertEqual(controller.pdf_summary_export_button.setFrame_.call_args.args[0].origin.y, 18)
+            for width, height in ((800, 620), (980, 850)):
+                window.contentView.return_value.bounds.return_value = NSMakeRect(0, 0, width, height)
+                controller.layout_pdf_summary_window()
+                prefix = controller.pdf_summary_name_prefix.setFrame_.call_args.args[0]
+                label = labels["Remove name prefix"].setFrame_.call_args.args[0]
+                last = controller.pdf_summary_checkboxes["npoints"].setFrame_.call_args.args[0]
+                self.assertGreaterEqual(last.origin.y - (prefix.origin.y + prefix.size.height), 12)
+                self.assertEqual(label.origin.y + label.size.height / 2, prefix.origin.y + prefix.size.height / 2)
+                self.assertLess(label.origin.x + label.size.width, prefix.origin.x)
+                language = controller.pdf_summary_language_menu.setFrame_.call_args.args[0]
+                self.assertGreaterEqual(language.origin.y, 0)
+                self.assertEqual(controller.pdf_summary_export_button.setFrame_.call_args.args[0].origin.y, 18)
         defaults = pdf_report_parameters(parameters, SummaryOptions())
         self.assertNotIn("stage", controller.pdf_summary_checkboxes)
         self.assertTrue(controller.pdf_summary_checkboxes["track_id"].state())
+        for key in ("date", "time"):
+            checkbox = controller.pdf_summary_checkboxes[key]
+            self.assertTrue(checkbox.state())
+            checkbox.setTitle_.assert_called_once_with(key.title())
         for key, parameter in PDF_CHECKPOINT_OPTIONS:
             checkbox = controller.pdf_summary_options[key]
             self.assertEqual(bool(checkbox.state()), defaults[parameter])
@@ -66,7 +94,7 @@ class PDFReportOptionsTests(unittest.TestCase):
             positions = [item for item in controller.pdf_summary_positions if item[0] is checkbox]
             self.assertEqual(len(positions), 1)
             _view, _x, top, _width, height, _flexible = positions[0]
-            self.assertLessEqual(top + height, 700)
+            self.assertLessEqual(top + height, controller.pdf_summary_body_height)
 
     def test_defaults_inherit_global_inclusion_and_combined_retrieval_setting(self):
         parameters = default_parameters()
@@ -103,8 +131,14 @@ class PDFReportOptionsTests(unittest.TestCase):
             pdf_summary_scope_menu=Mock(indexOfSelectedItem=Mock(return_value=0)),
             pdf_summary_orientation_menu=Mock(indexOfSelectedItem=Mock(return_value=0)),
             pdf_summary_name_prefix=Mock(stringValue=Mock(return_value="")),
+            pdf_summary_language_menu=Mock(indexOfSelectedItem=Mock(return_value=1)),
+            project_parameters=normalize_parameters({}),
+            report_output_format=lambda: "docx",
         )
         options = GPXEditorController.pdf_report_options(controller)
+        self.assertEqual(options.output_format, "docx")
+        self.assertEqual(options.language, "de")
+        self.assertEqual(controller.project_parameters["pdf.language"], "en")
         for index, (key, _parameter) in enumerate(PDF_CHECKPOINT_OPTIONS):
             self.assertEqual(getattr(options, key), bool(index % 2))
 

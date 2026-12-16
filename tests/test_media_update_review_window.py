@@ -83,6 +83,16 @@ class MediaUpdateReviewWindowTests(unittest.TestCase):
         controller._start_review_map_preparation.assert_called_once_with(apply_after=True)
         controller._start_control_file_update_commit.assert_not_called()
 
+    def test_review_media_only_leaves_map_repair_for_later(self):
+        controller = SimpleNamespace(
+            media_update_plan=object(), geolocations_running=False,
+            pending_slideshow_after_map_generation={"awaiting_review": True},
+            media_update_preview_window=Mock(), _reanalyze_control_update=Mock())
+        GPXTrackerController.reviewMediaOnly_.callable(controller, None)
+        controller.media_update_preview_window.orderOut_.assert_called_once_with(None)
+        controller._reanalyze_control_update.assert_called_once_with(media_only_update=True)
+        self.assertIsNone(controller.pending_slideshow_after_map_generation)
+
     def test_successful_recheck_applies_only_previously_confirmed_choices(self):
         controller = SimpleNamespace(
             media_review_map_preparation=dict(apply_after=True, place=False),

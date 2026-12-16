@@ -41,6 +41,8 @@ each package's supplied license or notice files.
 - Rasterio, Affine, Contextily, Mercantile, XYZServices, Joblib, Click, and
   Cligj: permissive licenses supplied by each project.
 - Geopy and GeographicLib: permissive licenses supplied by each project.
+- python-docx, lxml, and typing-extensions: see each package's bundled license
+  and third-party notices.
 - Requests, Certifi, Charset Normalizer, IDNA, and urllib3: permissive or
   MPL-2.0 licenses supplied by each project.
 - Setuptools and its bundled runtime support modules: MIT and other permissive

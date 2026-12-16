@@ -1,0 +1,26 @@
+Ein Tagebuch für den Export vorbereiten
+
+1. Das Tagebuch in Word schreiben
+Speichern Sie das Tagebuch als .docx. Beginnen Sie jeden Abschnitt mit der Word-Formatvorlage „Überschrift 1“ (Heading 1). Eine kurze, fett gedruckte Zeile mit Datum oder Etappenangabe kann ebenfalls als Überschrift erkannt werden. „Überschrift 1“ ist am zuverlässigsten. Text, Listen und eingebettete Bilder bis zur nächsten erkannten Überschrift gehören zu diesem Abschnitt.
+
+Alles vor dem ersten datierten oder nummerierten Abschnitt bildet den Vorspann. Legen Sie dort Cover und Vorwort an, mit den gewünschten Seitenumbrüchen. Word übernimmt die ursprüngliche Formatierung und Bildpositionen. Danach beginnen Abenteuertitel und Inhaltsverzeichnis auf einer neuen Seite. PDF verwendet ein lokal installiertes LibreOffice zum Rendern des Vorspanns. Ist es nicht verfügbar, weist der Export darauf hin und verwendet das normale Tagebuchlayout.
+
+2. Datum und Etappe in die Überschrift setzen
+Schreiben Sie möglichst das vollständige Datum und die Etappenangabe hinein, zum Beispiel:
+
+    Etappe 9, 09.05.2020: Mettendorf bis Echternacherbrück
+    30c. Etappe, 17.07.2021: Chenove bis Nuits-Saint-Georges
+    Stage #30c, 2021-07-17: Chenove bis Nuits-Saint-Georges
+
+„Etappe“ und „Stage“ werden als Schlüsselwörter erkannt. Auch „#30c“ ist möglich. Verwenden Sie für eindeutige Daten zum Beispiel TT.MM.JJJJ oder JJJJ-MM-TT. Das Datum wird mit dem Aufnahmedatum des Tracks verglichen. Eine Word-Listennummer ist nur ein Hinweis; für eine gezielte Zuordnung schreiben Sie die Track-ID direkt in die Überschrift. Enthält sie mehrere Etappenangaben, gilt die letzte. Im ausgegebenen Tagebuchtitel entfallen die früheren Angaben und der Buchstabe; der Buchstabe bleibt für die Zuordnung wirksam.
+
+Bei einem Ruhetag oder einem anderen Tag ohne Track kann eine datierte Überschrift wie „02.01.2022: Ankunft in Cluny“ ein eigenes Kapitel ergeben. Prüfen Sie seine Position in der Vorschau.
+
+3. Mehrere Tracks in einer Etappe
+Teilen sich Tracks die Etappennummer 30, können sie zum Beispiel 30a, 30b und 30c heißen. Mit „Etappe 30c, 17.07.2021“ wählen Sie genau 30c. Steht nur „Etappe 30“ in der Überschrift, kann ein eindeutiges Datum den passenden Track bestimmen. Passen mehrere Tracks zum selben Datum, stehen sie in der Vorschau unter „Zuordnung prüfen“. Wählen Sie dort das Ziel oder ziehen Sie die Zeile auf das passende Kapitel. Ungeklärte Einträge werden nicht exportiert. Bei widersprüchlichem Datum oder einem nicht verfügbaren Track weicht myCamino nicht automatisch auf einen anderen Track aus.
+
+4. Bilder einfügen
+Bilder direkt in Word einbetten, nicht als externe Dateien verlinken. myCamino übernimmt sie mit gleicher Ausrichtung und gleichem Seitenverhältnis. In neuen Word- und PDF-Berichten stehen bis zu drei Tagebuchbilder pro Zeile vor oder nach dem zusammenhängenden Text, mit mindestens einer Zeile Abstand. Ein einzelnes Tagebuchbild kann den freien Platz auf der Seite nutzen. Slideshow-Fotos folgen mit einer Zeile Abstand, wenn sie noch auf dieselbe Seite passen. Sie dürfen um bis zu 20 % kleiner werden, wenn das eine Seite spart oder ein einzelnes Foto in die nächste Bildzeile passt. Beim Einfügen in bestehende Berichte werden die Fotoseiten nicht neu umgebrochen.
+
+5. Tagebuch übernehmen
+Im Exportdialog „Diary (Word document)“ aktivieren, die .docx-Datei wählen und die Zuordnung prüfen. Ein Tagebuch kann in einen neuen PDF- oder Word-Bericht aufgenommen oder in eine neue Kopie eines bestehenden Word-Berichts eingefügt werden. Die ursprüngliche Tagebuchdatei bleibt unverändert.

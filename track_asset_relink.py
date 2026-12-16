@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from adventure_parameters import normalize_parameter_signature, parameter_signatures_match
+from filename_matching import filename_comparison_key
 from gpx_processing import (
     TRACK_FINGERPRINT_VERSION,
     data_fingerprint_from_segments,
@@ -103,6 +104,17 @@ def _layout_for_metadata(path: Path, metadata: dict) -> str:
     if "time" in layout or path.stem.casefold().endswith("-timelapse"):
         return "time-lapse"
     return "standard"
+
+
+def _is_existing_filename_alias(source: Path, destination: Path) -> bool:
+    if source == destination:
+        return True
+    if source.parent != destination.parent or filename_comparison_key(source.name) != filename_comparison_key(destination.name):
+        return False
+    try:
+        return source.samefile(destination)
+    except OSError:
+        return False
 
 
 def _stored_geometry_segments(metadata: dict) -> list[list[object]]:
@@ -280,7 +292,7 @@ def reconcile_track_sidecars(
     return report
 
 
-def _rewrite_control_text(text: str, filename_mapping: dict[str, str]) -> str:
+def _rewrite_control_text(text: str, filename_mapping: dict[str, str], output_dir: Path) -> str:
     pattern = re.compile(
         r"^(?P<prefix>\s*(?:#\s+)?#(?:Overviewmap|Map|MapBefore|MapAfter)\s*:\s*)"
         r"(?P<value>.*?)(?P<suffix>\s*)$",
@@ -298,7 +310,14 @@ def _rewrite_control_text(text: str, filename_mapping: dict[str, str]) -> str:
             output.append(line)
             continue
         value = match.group("value").strip()
-        replacement = filename_mapping.get(Path(value).name)
+        reference = Path(value).expanduser()
+        if reference.parent != Path(".") and not any(
+            (root / reference).resolve(strict=False).parent == output_dir
+            for root in (output_dir, output_dir.parent)
+        ):
+            output.append(line)
+            continue
+        replacement = filename_mapping.get(filename_comparison_key(reference.name))
         if replacement is None:
             output.append(line)
             continue
@@ -375,9 +394,13 @@ def relink_numbered_track_assets(
         key = (item["fingerprint"], item["layout"])
         matches = candidates.get(key, [])
         exact = [match for match in matches if match[0] == item["image"]]
+        if not exact:
+            exact = [match for match in matches
+                     if _is_existing_filename_alias(match[0], item["image"])
+                     and _is_existing_filename_alias(match[1], item["metadata"])]
         if exact:
-            source = exact[0]
             report.current.append(item["image"].name)
+            continue
         elif len(matches) == 1:
             source = matches[0]
         else:
@@ -407,9 +430,11 @@ def relink_numbered_track_assets(
                 )
                 return report
 
-    filename_mapping = {
-        item["source_image"].name: item["image"].name for item in changing
-    }
+    filename_mapping = {filename_comparison_key(item["source_image"].name): item["image"].name
+                        for item in changing}
+    if len(filename_mapping) != len(changing):
+        report.skipped.append("Map relinking is ambiguous: multiple operations share the same source filename.")
+        return report
     if control_files is None:
         root = Path(project_dir).resolve(strict=False) if project_dir else output_dir.parent
         control_files = sorted(root.glob("*.lst"))
@@ -421,9 +446,12 @@ def relink_numbered_track_assets(
             continue
         try:
             original = path.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeError):
+            if changing:
+                report.skipped.append(f"{path.name}: could not check existing map references")
+                return report
             continue
-        updated = _rewrite_control_text(original, filename_mapping)
+        updated = _rewrite_control_text(original, filename_mapping, output_dir)
         if updated != original:
             control_originals[path] = original
             control_updates[path] = updated
@@ -595,8 +623,9 @@ def relink_numbered_track_assets(
     for path in control_files:
         try:
             text = Path(path).read_text(encoding="utf-8")
-        except OSError:
-            continue
+        except (OSError, UnicodeError):
+            return report  # Do not delete the source when references cannot be verified.
+        text = filename_comparison_key(text)
         referenced_names.update(
             name for name in filename_mapping if name in text
         )
@@ -604,7 +633,7 @@ def relink_numbered_track_assets(
         path for item in changing for path in (item["image"], item["metadata"])
     }
     for item in changing:
-        if item["source_image"].name in referenced_names:
+        if filename_comparison_key(item["source_image"].name) in referenced_names:
             continue
         for old_path in (item["source_image"], item["source_metadata"]):
             if old_path not in destination_paths:

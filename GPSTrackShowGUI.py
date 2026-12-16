@@ -15,6 +15,8 @@ import re
 import tempfile
 import threading
 import time
+from copy import copy
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -59,7 +61,6 @@ from AppKit import (
     NSMenu,
     NSMenuItem,
     NSModalResponseOK,
-    NSInsetRect,
     NSOpenPanel,
     NSPasteboard,
     NSPopUpButton,
@@ -128,26 +129,17 @@ from cocoa_application_news import install_application_news
 from network_availability import network_availability
 from media_import_utils import MediaImportResult, accepted_media_paths, import_media_files
 
-try:
-    from AVFoundation import AVPlayer
-    from AVKit import AVPlayerView, AVPlayerViewControlsStyleInline
-    from CoreMedia import CMTimeMake
-
-    AVKIT_MEDIA_VIEWER_AVAILABLE = True
-except (ImportError, ModuleNotFoundError):
-    AVKIT_MEDIA_VIEWER_AVAILABLE = False
-    AVPlayer = None
-    AVPlayerView = None
-    AVPlayerViewControlsStyleInline = 1
-    CMTimeMake = None
+from cocoa_media_viewer import shared_media_viewer
 
 from GetGeoLocations import (
     GPS_NOT_AVAILABLE,
     PLACE_NOT_AVAILABLE,
     PLACE_FAILED,
     PLACE_NOT_REQUESTED,
+    ControlFileUpdateConflict,
     ProcessingCancelled as GeoLocationsCancelled,
     analyze_control_file_updates,
+    analyze_open_control_simplification,
     analyze_track_map_reference_updates,
     build_sorted_output_path,
     commit_control_file_update_plan,
@@ -164,8 +156,10 @@ from GetGeoLocations import (
     project_control_plan_text,
     render_project_map_plan,
     render_stage_map_specs,
+    playback_track_map_specs,
     project_map_spec_is_current,
     map_covers_attached_media,
+    stage_map_background_is_current,
     render_media_map_specs,
     run_with_options as run_geolocations_with_options,
     track_endpoint_entry_matches,
@@ -201,6 +195,7 @@ from gpx_tracks_table import (
     upgrade_timed_track_sidecars,
 )
 from plot_metadata_utils import (
+    compact_weather_summary,
     media_sidecar_freshness,
     read_photo_metadata,
     read_plot_metadata,
@@ -301,7 +296,6 @@ from track_asset_relink import (
 from map_provider_utils import (
     DEFAULT_TILE_CACHE_DIR,
     TileCacheMissError,
-    cached_contextily_tile_urls,
     contextily_provider,
     provider_requires_credential,
     read_provider_credential,
@@ -313,6 +307,7 @@ from historical_weather import (
     WeatherOptions,
     enrich_media_weather,
 )
+from map_tile_cache import cache_for, cache_job
 from map_provider_setup import (
     load_map_provider_preference,
     save_map_provider_preference,
@@ -438,12 +433,13 @@ def audio_disclosure_window_height(
     if maximum_height is not None:
         height = min(height, max(float(MIN_WINDOW_HEIGHT), float(maximum_height)))
     return height
-CONTROL_TABLE_COLUMNS = ["preview", "file_datetime", "type", "name", "time", "gps", "place"]
+CONTROL_TABLE_COLUMNS = ["preview", "file_datetime", "type", "name", "track", "time", "gps", "place"]
 CONTROL_TABLE_TITLES = {
     "preview": "",
     "file_datetime": "File date",
     "type": "Type",
     "name": "File / Date / Map",
+    "track": "Track",
     "time": "Time",
     "gps": "GPS coordinates",
     "place": "Place",
@@ -528,6 +524,12 @@ PROJECT_AUDIO_DIRECTORY_NAME = "audio"
 PROJECT_NARRATION_DIRECTORY_NAME = "narration"
 SLIDESHOW_CHECKPOINT_VERSION = 7
 SLIDESHOW_CHECKPOINT_HISTORY_LIMIT = 20
+_checked_control_simplifications = set()
+_RECHECK_CONTROL_AFTER_STATUS = (None, None)
+_CONTROL_TABLE_SHORTCUTS = (
+    "h: Help. Double-click: preview. Drag rows to reorder. Cmd-I: insert. "
+    "Cmd-F/Shift-Cmd-F: search. Cmd-C/V/X/Z: edit."
+)
 
 
 def normalize_slideshow_resume_history(value: object) -> list[dict]:
@@ -605,6 +607,15 @@ def validated_slideshow_resume_position(
     return dict(position)
 
 
+def checkpoint_matches_review_source(checkpoint, signature):
+    if not isinstance(checkpoint, dict) or not signature or len(signature) < 3:
+        return False
+    identity = checkpoint.get("control_file_identity")
+    return bool(isinstance(identity, dict) and checkpoint.get("version") == SLIDESHOW_CHECKPOINT_VERSION
+                and not checkpoint.get("completed")
+                and (identity.get("path"), identity.get("size"), identity.get("mtime_ns")) == signature[:3])
+
+
 def slideshow_track_start_position(selection, control_file_path, trackimages_dir, *, include_hidden_tracks=False):
     """Resolve a map selection after preparation, never against obsolete rows."""
     from slideshow_stages import filter_hidden_track_lines, normalize_track_start, track_control_start, track_identity
@@ -638,6 +649,8 @@ def control_file_update_requires_review(plan) -> bool:
     """Return whether media membership or placement needs explicit review."""
     if plan is None:
         return False
+    if getattr(plan, "redundant_date_rows", ()):
+        return True
     track_maps = getattr(plan, "track_maps", None)
     if getattr(track_maps, "stage_replacement_entries", None) is not None:
         return True
@@ -1143,45 +1156,12 @@ def control_table_follow_selection_action(enabled, selected_indexes, live_row):
     return "follow" if indexes[0] == live_row else "jump"
 
 
-def media_viewer_control_row_index(source, items, index):
-    """Return the originating control-table row for the visible viewer item."""
-    if source != "control" or not items or index < 0 or index >= len(items):
-        return None
-    try:
-        return int(items[index]["index"])
-    except (KeyError, TypeError, ValueError):
-        return None
 
 
-def compact_weather_summary(metadata):
-    """Return a compact one-line weather description from a media sidecar."""
-    weather = metadata.get("weather") if isinstance(metadata, dict) else None
-    values = weather.get("values") if isinstance(weather, dict) else None
-    if not isinstance(values, dict):
-        return ""
-    fields = []
-    formats = (
-        ("temperature_2m", lambda value: f"{value:.1f} °C"),
-        ("relative_humidity_2m", lambda value: f"RH {value:.0f}%"),
-        ("wind_speed_10m", lambda value: f"wind {value:.1f} km/h"),
-        ("precipitation", lambda value: f"rain {value:.1f} mm"),
-        ("pressure_msl", lambda value: f"{value:.0f} hPa"),
-        ("cloud_cover", lambda value: f"cloud {value:.0f}%"),
-    )
-    for key, formatter in formats:
-        try:
-            value = values.get(key)
-            if value is not None:
-                fields.append(formatter(float(value)))
-        except (TypeError, ValueError):
-            continue
-    return " · ".join(fields)
-
-
-def missing_control_map_assets(control_text, trackimages_dir):
+def missing_control_map_assets(control_text, trackimages_dir, *, include_hidden_tracks=False):
     """Return unavailable enabled map assets required by a control file."""
     return list(dict.fromkeys(path.name for path in referenced_control_map_assets(
-        control_text, trackimages_dir) if not path.is_file()))
+        control_text, trackimages_dir, include_hidden_tracks=include_hidden_tracks) if not path.is_file()))
 
 
 def protected_control_map_paths(trackimages_dir):
@@ -1203,17 +1183,101 @@ def select_map_repair_numbers(context, update_numbers, required_names):
     """
     if required_names is None:
         return update_numbers, set()
-    owners = {Path(context["overview_path"]).name.casefold(): 0}
+    owners = {filename_comparison_key(Path(context["overview_path"]).name, case_sensitive=False): 0}
     for track in context.get("tracks", []):
         for key in ("track_plot_image_filename", "track_plot_time_lapse_image_filename"):
             name = track.get(key)
             if name:
-                owners[Path(name).name.casefold()] = int(track["table_number"])
-    unknown = required_names - owners.keys()
+                owners[filename_comparison_key(Path(name).name, case_sensitive=False)] = int(track["table_number"])
+    keys = {name: filename_comparison_key(name, case_sensitive=False) for name in required_names}
+    unknown = {name for name, key in keys.items() if key not in owners}
     if unknown:
         return update_numbers, unknown
-    selected = {owners[name] for name in required_names}
+    selected = {owners[key] for key in keys.values()}
     return [number for number in update_numbers if number in selected], set()
+
+
+def playback_map_repair_target(project, control_path, summary_path, control_text, missing_names, *, include_hidden=False):
+    """Keep authored rows as-is until the existing structural review is accepted."""
+    entries = parse_control_file_entries(control_text.splitlines())
+    plan = analyze_track_map_reference_updates(
+        project, control_path, summary_path, control_entries=entries,
+        include_hidden_tracks=include_hidden,
+    )
+    replacement = plan.stage_replacement_entries
+    if not replacement:
+        return control_text, ()
+    missing = {filename_comparison_key(name, case_sensitive=False) for name in missing_names}
+    retained = set()
+    replaced_names = set()
+    for row in entries:
+        if row.get("type") == "map" and not row.get("disabled"):
+            name = Path(row["name"]).name
+            replaced_names.update(filename_comparison_key(value, case_sensitive=False)
+                                  for value in (name, time_lapse_track_map_name(name)))
+    for row in replacement:
+        if row.get("type") == "map" and not row.get("disabled"):
+            name = Path(row["name"]).name
+            retained.update(filename_comparison_key(value, case_sensitive=False)
+                            for value in (name, time_lapse_track_map_name(name)))
+    outdated = missing & (replaced_names - retained)
+    obsolete = tuple(name for name in missing_names if filename_comparison_key(name, case_sensitive=False) in outdated)
+    if not obsolete:
+        return control_text, ()
+    return "\n".join(row["line"] for row in replacement), obsolete
+
+
+def rebase_map_review_checkpoint(position, old_text, control_path):
+    """Keep the original start row when a reviewed map change shifted its index."""
+    from difflib import SequenceMatcher
+
+    if not isinstance(position, dict) or position.get("track_start") or not old_text:
+        return position
+    before = [line.strip() for line in old_text.splitlines() if line.strip()]
+    after = [line.strip() for line in control_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    index = position.get("playlist_index")
+    if not isinstance(index, int) or not 0 <= index < len(before) or before[index] != position.get("line_text"):
+        return None
+    new_index = None
+    for kind, a, end, b, stop in SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
+        if not a <= index < end:
+            continue
+        if kind == "equal":
+            new_index = b + index - a
+        elif kind == "replace" and end - a == stop - b and all(
+                left.casefold().startswith("#map:") and right.casefold().startswith("#map:")
+                for left, right in zip(before[a:end], after[b:stop])):
+            new_index = b + index - a
+        break
+    if new_index is None:
+        return None
+    path = str(control_path.resolve(strict=False))
+    stat = control_path.stat()
+    return {**position, "control_file": path, "playlist_index": new_index, "line_text": after[new_index],
+            "control_file_identity": {"path": path, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}}
+
+
+def rebase_simplified_control_history(history, simplification, source, destination):
+    """Translate saved occurrences without matching repeated filenames by value."""
+    original = [line.strip() for line in simplification.original_text.splitlines() if line.strip()]
+    updated = [line.strip() for line in simplification.replacement_text.splitlines() if line.strip()]
+    positions = simplification.retained_rows
+    result = []
+    for checkpoint in history:
+        if not checkpoint_matches_review_source(checkpoint, source):
+            result.append(checkpoint)
+            continue
+        index = checkpoint.get("playlist_index")
+        if index not in positions or checkpoint.get("line_text") != original[index]:
+            continue
+        index = positions[index]
+        item = {**checkpoint, "playlist_index": index, "line_text": updated[index],
+                "control_file_identity": dict(zip(("path", "size", "mtime_ns"), destination))}
+        for field in ("block_map_index", "media_index"):
+            if isinstance(item.get(field), int):
+                item[field] = positions.get(item[field])
+        result.append(item)
+    return result
 
 
 def slideshow_dependency_issues(control_text, trackimages_dir, context, *, read_metadata=None):
@@ -1231,7 +1295,7 @@ def slideshow_dependency_issues(control_text, trackimages_dir, context, *, read_
         ):
             name = Path(str(track.get(key, ""))).name
             if name:
-                track_by_map_name[name.casefold()] = track
+                track_by_map_name[filename_comparison_key(name, case_sensitive=False)] = track
 
     expected_overview = [
         str(track.get("track_geometry_fingerprint", "")) for track in tracks
@@ -1241,19 +1305,23 @@ def slideshow_dependency_issues(control_text, trackimages_dir, context, *, read_
         for track in tracks
         if str(track.get("table_number", "")).isdigit()
     }
-    from slideshow_stages import attached_media_points, filter_hidden_track_lines, parse_track_context, track_identity
+    from slideshow_stages import attached_media_points, filter_hidden_track_lines, parse_track_context, stage_key, track_identity
     playback_lines = filter_hidden_track_lines(str(control_text).splitlines(), tracks,
                                                bool(context.get("include_hidden_tracks", False)))
     from slideshow_stages import missing_stage_route_insertions, StageRoutesIncomplete
     insertions = missing_stage_route_insertions(str(control_text).splitlines(), tracks,
         include_hidden=bool(context.get("include_hidden_tracks", False)))
-    attached = attached_media_points(playback_lines)
+    attached = attached_media_points(playback_lines, tracks)
+    current = {track_identity(row): row for row in tracks}
+    stage_members = {}
+    for row in tracks:
+        stage_members.setdefault(stage_key(row), []).append(row)
 
     def check_map(path, *, expected_kind):
         if not path.is_file():
             map_issues.append(path.name)
             return
-        track = track_by_map_name.get(path.name.casefold())
+        track = track_by_map_name.get(filename_comparison_key(path.name, case_sensitive=False))
         if expected_kind == "other":
             return
         try:
@@ -1263,29 +1331,20 @@ def slideshow_dependency_issues(control_text, trackimages_dir, context, *, read_
         if not map_uses_dynamic_overlays(metadata):
             map_issues.append(path.name)
             return
-        identities = metadata.get("stage_included_member_ids", [track_identity(track or metadata)])
+        if expected_kind == "track" and metadata.get("stage_plan_version"):
+            saved = next(iter(metadata.get("stage_members", ())), {})
+            group_key = stage_key(current.get(track_identity(saved), {}))
+            members = stage_members.get(group_key, ())
+            included = [row for row in members if context.get("include_hidden_tracks") or not row.get("hidden")]
+            points = [point for row in included for point in attached.get(track_identity(row), ())]
+            if not stage_map_background_is_current(metadata, members, included, points):
+                map_issues.append(path.name)
+            return
+        identities = [track_identity(track or metadata)]
         points = ([point for values in attached.values() for point in values] if expected_kind == "overview"
                   else [point for identity in identities for point in attached.get(identity, [])])
         if not map_covers_attached_media(metadata, points):
             map_issues.append(path.name)
-            return
-        if expected_kind == "track" and metadata.get("stage_plan_version"):
-            from slideshow_stages import stage_key
-            current = {track_identity(row): row for row in tracks}
-            members = metadata.get("stage_members", [])
-            included = metadata.get("stage_included_member_ids", [])
-            saved = {track_identity(row): row for row in members}
-            group_key = stage_key(current.get(next(iter(saved), 0), {})) if saved else None
-            expected_members = {identity for identity, row in current.items() if stage_key(row) == group_key}
-            expected_included = {identity for identity in expected_members
-                                 if context.get("include_hidden_tracks") or not current[identity].get("hidden")}
-            if (not saved or not included or set(saved) != expected_members
-                    or set(included) != expected_included
-                    or any(identity not in current or identity not in saved
-                           or not current[identity].get("track_geometry_fingerprint")
-                           or saved[identity].get("track_geometry_fingerprint") != current[identity]["track_geometry_fingerprint"]
-                           for identity in included)):
-                map_issues.append(path.name)
             return
         if expected_kind == "track":
             if track is None:
@@ -1665,6 +1724,8 @@ class SlideShowControlTableDataSource(NSObject):
             return self.controller.preview_image_for_control_row(model_index)
         if identifier == "file_datetime":
             return self.controller.file_datetime_for_control_row(model_index)
+        if identifier == "track":
+            return self.controller.control_table_track_labels.get(model_index, "")
         if identifier == "type":
             return normalize_control_row_type(
                 self.controller.control_table_rows[model_index].get(identifier, "")
@@ -1676,12 +1737,14 @@ class SlideShowControlTableDataSource(NSObject):
         if model_index is None:
             return
         identifier = str(table_column.identifier())
-        if identifier in {"preview", "file_datetime"} or identifier not in CONTROL_TABLE_COLUMNS:
+        if identifier in {"preview", "file_datetime", "track"} or identifier not in CONTROL_TABLE_COLUMNS:
             return
         self.controller.update_control_table_cell(model_index, identifier, str(value or ""))
 
     def tableView_shouldEditTableColumn_row_(self, table_view, _table_column, _row_index):
-        if str(_table_column.identifier()) in {"preview", "file_datetime"}:
+        if self.controller._control_table_update_locked():
+            return False
+        if str(_table_column.identifier()) in {"preview", "file_datetime", "track"}:
             return False
         window = table_view.window()
         if window is not None:
@@ -1695,6 +1758,7 @@ class SlideShowControlTableDataSource(NSObject):
         table_view = notification.object()
         if self.controller.control_table_programmatic_selection:
             return
+        self.controller._publish_control_media_selection()
         if self.controller._handle_following_control_table_selection():
             return
         self.controller._suspend_control_table_sync("selection")
@@ -1742,6 +1806,8 @@ class SlideShowControlTableDataSource(NSObject):
         return True
 
     def tableView_validateDrop_proposedRow_proposedDropOperation_(self, table_view, _info, row, _operation):
+        if self.controller._control_table_update_locked():
+            return 0
         table_view.setDropRow_dropOperation_(row, NSTableViewDropAbove)
         return NSDragOperationMove
 
@@ -2106,170 +2172,6 @@ class GPSTrackShowGUIPlotViewerView(NSView):
         objc.super(GPSTrackShowGUIPlotViewerView, self).keyDown_(event)
 
 
-class SlideShowMediaViewerDelegate(NSObject):
-    """Lifecycle hooks for the slide-show media preview window."""
-
-    def initWithController_(self, controller):
-        self = objc.super(SlideShowMediaViewerDelegate, self).init()
-        if self is None:
-            return None
-        self.controller = controller
-        return self
-
-    def windowShouldClose_(self, _sender):
-        self.controller.close_media_viewer()
-        return False
-
-
-class SlideShowMediaViewerView(NSView):
-    """Key-aware image/video preview view for slide-show control rows."""
-
-    def initWithController_(self, controller):
-        self = objc.super(SlideShowMediaViewerView, self).initWithFrame_(NSMakeRect(0, 0, 960, 640))
-        if self is None:
-            return None
-        self.controller = controller
-        self.show_info = True
-        self.show_help = False
-        self.hint_until = 0.0
-        return self
-
-    def acceptsFirstResponder(self):
-        return True
-
-    def isFlipped(self):
-        return False
-
-    def keyDown_(self, event):
-        key = str(event.charactersIgnoringModifiers() or event.characters() or "")
-        key_code = int(event.keyCode())
-        if key in {"q", "Q"}:
-            self.controller.close_media_viewer()
-            return
-        if key in {"h", "H"}:
-            self.show_help = not self.show_help
-            self.setNeedsDisplay_(True)
-            return
-        if key in {"i", "I"}:
-            self.show_info = not self.show_info
-            self.setNeedsDisplay_(True)
-            return
-        if key in {"s", "S"}:
-            self.controller.toggle_media_viewer_sort()
-            return
-        if key_code in {36, 49}:
-            item = self.controller.current_media_viewer_item()
-            if item is not None and item.get("kind") == "video":
-                self.controller.toggle_media_viewer_video_playback()
-            return
-        if key_code in {123, 126}:
-            self.controller.show_previous_control_media()
-            return
-        if key_code in {124, 125}:
-            self.controller.show_next_control_media()
-            return
-        objc.super(SlideShowMediaViewerView, self).keyDown_(event)
-
-    def drawRect_(self, dirty_rect):
-        NSColor.blackColor().setFill()
-        NSBezierPath.fillRect_(dirty_rect)
-        item = self.controller.current_media_viewer_item()
-        bounds = self.bounds()
-        if item is None:
-            self._draw_panel(["No media selected."], bounds)
-            return
-
-        if item.get("kind") == "image" and item.get("image") is not None:
-            image = item["image"]
-            image.drawInRect_fromRect_operation_fraction_(
-                self._image_rect(image, bounds),
-                NSMakeRect(0, 0, image.size().width, image.size().height),
-                2,
-                1.0,
-            )
-        else:
-            self._draw_panel(
-                [
-                    "Video clip",
-                    str(item.get("path", "")),
-                    "Press Return or double-click the file in Finder to play with the default viewer.",
-                ],
-                bounds,
-                width=680.0,
-            )
-
-        if self.show_info:
-            self._draw_info_overlay(item, bounds)
-        if not self.show_help and time.time() < self.hint_until:
-            self._draw_panel(
-                [
-                    "Press h for help.",
-                    "Use cursor keys to move photos backward and forward.",
-                ],
-                bounds,
-                width=430.0,
-            )
-        if self.show_help:
-            self._draw_panel(
-                [
-                    "Keys",
-                    "Left/Up: previous media",
-                    "Right/Down: next media",
-                    "Space/Return: play or pause video",
-                    "i: show/hide info overlay",
-                    "s: sort by filename/date",
-                    "h: show/hide this help",
-                    "q: close window",
-                ],
-                bounds,
-                width=360.0,
-            )
-
-    def mouseDown_(self, event):
-        if int(event.clickCount()) >= 2:
-            item = self.controller.current_media_viewer_item()
-            if item is not None and item.get("kind") == "video":
-                self.controller.toggle_media_viewer_video_playback()
-
-    def _image_rect(self, image, bounds):
-        image_size = image.size()
-        image_width = max(float(image_size.width), 1.0)
-        image_height = max(float(image_size.height), 1.0)
-        scale = min(bounds.size.width / image_width, bounds.size.height / image_height)
-        width = image_width * scale
-        height = image_height * scale
-        return NSMakeRect(
-            bounds.origin.x + (bounds.size.width - width) / 2.0,
-            bounds.origin.y + (bounds.size.height - height) / 2.0,
-            width,
-            height,
-        )
-
-    def _draw_info_overlay(self, item, bounds):
-        lines = [str(item.get("name", ""))]
-        if item.get("time"):
-            lines.append(f"Date/time: {item.get('time')}")
-        if item.get("gps"):
-            lines.append(f"GPS: {item.get('gps')}")
-        if item.get("place"):
-            lines.append(f"Place: {item.get('place')}")
-        if item.get("weather"):
-            lines.append(f"Weather: {item.get('weather')}")
-        self._draw_panel(lines, bounds, width=720.0, bottom=True)
-
-    def _draw_panel(self, lines, bounds, width=420.0, bottom=False):
-        panel_height = 22.0 + 18.0 * len(lines)
-        x = bounds.origin.x + 18.0
-        y = bounds.origin.y + 18.0 if bottom else bounds.origin.y + bounds.size.height - panel_height - 18.0
-        rect = NSMakeRect(x, y, min(width, bounds.size.width - 36.0), panel_height)
-        NSColor.colorWithCalibratedWhite_alpha_(0.0, 0.68).setFill()
-        NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(rect, 10.0, 10.0).fill()
-        text = "\n".join(lines)
-        attrs = {
-            NSForegroundColorAttributeName: NSColor.whiteColor(),
-            NSFontAttributeName: NSFont.systemFontOfSize_(13.0),
-        }
-        NSString.stringWithString_(text).drawInRect_withAttributes_(NSInsetRect(rect, 12.0, 8.0), attrs)
 
 
 class GeoLocationsOutputWriter:
@@ -2601,6 +2503,7 @@ class GPXTrackerController(NSObject):
         self.narration_source = None
         self.narration_playlist = None
         self.audio_section_expanded = False
+        self.adventure_export_options = {}
         self.parameters = default_parameters()
         self.weather_consent = "unasked"
         self.untimed_prompt_suppressions = set()
@@ -2724,6 +2627,9 @@ class GPXTrackerController(NSObject):
         self.control_table_show_previews = self.control_table_preview_size != "off"
         self.control_table_media_hidden = False
         self.control_table_filter_key = "all"
+        self.control_table_track_labels = {}
+        self.control_table_hidden_track_rows = set()
+        self.control_table_visible_tracks_only = False
         self.control_table_media_filter_button = None
         self.control_table_filter_popup = None
         self.control_table_reset_filter_button = None
@@ -2752,19 +2658,7 @@ class GPXTrackerController(NSObject):
         self.caption_directive_help_window = None
         self.caption_directive_help_text = None
         self.saved_project_payload = None
-        self.media_viewer_window = None
-        self.media_viewer_view = None
-        self.media_viewer_delegate = None
-        self.media_viewer_items = []
-        self.media_viewer_index = 0
-        self.media_viewer_source = "control"
-        self.media_viewer_sort_mode = "filename"
-        self.media_viewer_image_cache = {}
-        self.media_viewer_hint_timer = None
-        self.media_viewer_video_player = None
-        self.media_viewer_video_view = None
-        self.media_viewer_video_path = None
-        self.media_viewer_video_preroll = None
+        self.media_viewer = None
         self.media_browser_window = None
         self.media_browser_window_delegate = (
             GPSTrackShowGUIMediaBrowserWindowDelegate.alloc().initWithController_(self)
@@ -2792,6 +2686,7 @@ class GPXTrackerController(NSObject):
         self.media_update_preview_track_text = None
         self.media_update_preview_filter_popup = None
         self.media_update_preview_hint = None
+        self.media_update_preview_date_button = None
         self.media_update_preview_filter = "review"
         self.media_update_preview_visible_items = []
         self.media_update_preview_sort_column = "new_time"
@@ -3193,7 +3088,7 @@ class GPXTrackerController(NSObject):
         self.slideshow_continue_button = self._make_button("Continue", "continueSelectedSlideShow:")
         self.slideshow_continue_button.setEnabled_(False)
         self.slideshow_choose_button = self._make_button("Choose", "editControlFile:")
-        self.pdf_summary_button = self._make_button("PDF Summary", "exportPdfSummary:")
+        self.pdf_summary_button = self._make_button("Export", "exportPdfSummary:")
         self.root_view.addSubview_(self.slideshow_start_button)
         self.root_view.addSubview_(self.slideshow_continue_button)
         self.root_view.addSubview_(self.slideshow_choose_button)
@@ -3552,7 +3447,7 @@ class GPXTrackerController(NSObject):
         self.music_help_button.setToolTip_(
             "Explain #MUSIC directives, playlist labels, albums, loops, volume, and audio switching."
         )
-        self.slideshow_box.setToolTip_("Launch the final slide show or export a GPX track PDF summary.")
+        self.slideshow_box.setToolTip_("Launch the final slide show or export a GPX track report as PDF or Word.")
         self.slideshow_label.setToolTip_("Choose Standard or Time-Lapse playback before starting.")
         self.slideshow_label.setToolTip_("The initial playback style is selected in Settings. Use t and Shift-t during playback to change it.")
         self.slideshow_start_button.setToolTip_("Launch the selected slide-show type from the beginning.")
@@ -3562,7 +3457,7 @@ class GPXTrackerController(NSObject):
         self.slideshow_choose_button.setToolTip_(
             "Open the control-file editor, choose an exact row, and use Start Slide Show Here."
         )
-        self.pdf_summary_button.setToolTip_("Create a printable track summary, with optional maps and elevation profiles.")
+        self.pdf_summary_button.setToolTip_("Export a PDF or editable Word report, with optional maps and elevation profiles.")
         self.music_label.setToolTip_("The active playlist inside the project's fixed audio folder.")
         self.music_field.setToolTip_(
             "Shows the selected .playlist file. Without a selected playlist, "
@@ -4493,7 +4388,7 @@ class GPXTrackerController(NSObject):
             control_lines=control_lines,
         )
         if status.warning:
-            return " | Map Generation is required before the control file can be updated"
+            return " | Track map references may need preparation; media imports are reviewed separately"
         if status.change_count:
             return f" | Control file needs update: {status.change_count} Track Map reference(s)"
         return " | Control file up to date"
@@ -4799,11 +4694,11 @@ class GPXTrackerController(NSObject):
         return summary_path, result
 
     def _track_plot_match_key(self, path_or_name):
-        name = Path(str(path_or_name)).name
+        name = filename_comparison_key(Path(str(path_or_name)).name, case_sensitive=False)
         match = re.match(r"^0*(\d+)_(.+)$", name)
         if match:
-            return f"{int(match.group(1))}_{match.group(2)}".lower()
-        return name.lower()
+            return f"{int(match.group(1))}_{match.group(2)}"
+        return name
 
     def _track_plot_exists(self, output_image):
         return self._existing_track_plot_path(output_image) is not None
@@ -4814,13 +4709,13 @@ class GPXTrackerController(NSObject):
             return image_path
         expected_key = self._track_plot_match_key(image_path.name)
         try:
-            for candidate in image_path.parent.iterdir():
-                if (
-                    candidate.is_file()
+            matches = [
+                candidate for candidate in image_path.parent.iterdir()
+                if (candidate.is_file()
                     and candidate.suffix.lower() == image_path.suffix.lower()
-                    and self._track_plot_match_key(candidate.name) == expected_key
-                ):
-                    return candidate.resolve(strict=False)
+                    and self._track_plot_match_key(candidate.name) == expected_key)]
+            if len(matches) == 1:
+                return matches[0].resolve(strict=False)
         except OSError:
             return None
         return None
@@ -4844,7 +4739,10 @@ class GPXTrackerController(NSObject):
             protected_paths = protected_control_map_paths(output_dir)
         except (OSError, UnicodeError):
             return []  # An unreadable control file cannot prove assets obsolete.
+        protected_keys = {filename_comparison_key(path, case_sensitive=False) for path in protected_paths}
+        expected = {filename_comparison_key(name, case_sensitive=False) for name in expected_names}
         family = sanitize_filename_component(str(context["output_base"])) if context.get("output_base") else None
+        family = filename_comparison_key(family, case_sensitive=False) if family else None
         removed = []
         try:
             candidates = list(output_dir.iterdir())
@@ -4857,12 +4755,12 @@ class GPXTrackerController(NSObject):
                 continue
             if not re.match(r"^\d+_.+", candidate.name):
                 continue
-            if family and not (candidate.stem.endswith(f"_{family}")
-                               or candidate.stem.endswith(f"_{family}-timelapse")):
+            stem = filename_comparison_key(candidate.stem, case_sensitive=False)
+            if family and not (stem.endswith(f"_{family}") or stem.endswith(f"_{family}-timelapse")):
                 continue
-            if candidate.name in expected_names:
+            if filename_comparison_key(candidate.name, case_sensitive=False) in expected:
                 continue
-            if candidate.resolve(strict=False) in protected_paths:
+            if filename_comparison_key(candidate.resolve(strict=False), case_sensitive=False) in protected_keys:
                 continue
             try:
                 candidate.unlink()
@@ -4905,6 +4803,9 @@ class GPXTrackerController(NSObject):
             ).strip("_")
             if base:
                 family_prefixes.add(base)
+        expected = {filename_comparison_key(name, case_sensitive=False) for name in expected}
+        protected_keys = {filename_comparison_key(path, case_sensitive=False) for path in protected_paths}
+        family_prefixes = {filename_comparison_key(name, case_sensitive=False) for name in family_prefixes}
         removed = []
         try:
             candidates = list(output_dir.iterdir())
@@ -4913,14 +4814,15 @@ class GPXTrackerController(NSObject):
         for candidate in candidates:
             if not candidate.is_file() or candidate.suffix.lower() not in {".png", ".json"}:
                 continue
+            name = filename_comparison_key(candidate.name, case_sensitive=False)
             if not any(
-                candidate.name.startswith(f"{prefix}-media-")
+                name.startswith(f"{prefix}-media-")
                 for prefix in family_prefixes
             ):
                 continue
-            if candidate.name in expected:
+            if name in expected:
                 continue
-            if candidate.resolve(strict=False) in protected_paths:
+            if filename_comparison_key(candidate.resolve(strict=False), case_sensitive=False) in protected_keys:
                 continue
             try:
                 candidate.unlink()
@@ -6066,6 +5968,11 @@ class GPXTrackerController(NSObject):
             "ui": {"audio_section_expanded": bool(self.audio_section_expanded)},
             "workflow_assistant": dict(self.workflow_assistant_state),
         }
+        host = getattr(self, "adventure_map_host", None)
+        export_options = ((getattr(host, "adventure_payload", None) or {}).get("export_options") if host is not None
+                          else getattr(self, "adventure_export_options", None))
+        if export_options:
+            payload["export_options"] = dict(export_options)
         if self.gpx_identity is None:
             payload.pop("gpx_identity", None)
         return payload
@@ -6374,6 +6281,7 @@ class GPXTrackerController(NSObject):
         try:
             self.parameters = default_parameters()
             self.audio_section_expanded = False
+            self.adventure_export_options = {}
             provider_preference = load_map_provider_preference()
             preferred_provider = str(
                 provider_preference.get("preferred_output_provider", "")
@@ -6483,6 +6391,8 @@ class GPXTrackerController(NSObject):
         return True
 
     def _update_loaded_project_fields(self, data):
+        if getattr(self, "media_viewer", None) is not None:
+            self.media_viewer.reset()
         self.adventure_autosave_suspended += 1
         try:
             self._update_loaded_project_fields_without_autosave(data)
@@ -6519,6 +6429,7 @@ class GPXTrackerController(NSObject):
             else ""
         )
         ui_state = data.get("ui", {})
+        self.adventure_export_options = dict(data["export_options"]) if isinstance(data.get("export_options"), dict) else {}
         self.audio_section_expanded = bool(
             ui_state.get("audio_section_expanded", False)
             if isinstance(ui_state, dict)
@@ -6666,21 +6577,7 @@ class GPXTrackerController(NSObject):
         return paths
 
     def _async_track_plot_exists(self, output_image):
-        image_path = Path(output_image).resolve(strict=False)
-        if image_path.exists():
-            return image_path
-        expected_key = self._track_plot_match_key(image_path.name)
-        try:
-            for candidate in image_path.parent.iterdir():
-                if (
-                    candidate.is_file()
-                    and candidate.suffix.lower() == image_path.suffix.lower()
-                    and self._track_plot_match_key(candidate.name) == expected_key
-                ):
-                    return candidate.resolve(strict=False)
-        except OSError:
-            return None
-        return None
+        return self._existing_track_plot_path(output_image)
 
     def _compute_async_project_status(self, snapshot):
         project_dir = snapshot["project_dir"]
@@ -6847,7 +6744,7 @@ class GPXTrackerController(NSObject):
                 )
                 if sync_plan.warning:
                     result["control_summary"] += (
-                        " | Map Generation is required before the control file can be updated"
+                        " | Track map references may need preparation; media imports are reviewed separately"
                     )
                 elif sync_plan.change_count:
                     result["control_summary"] += (
@@ -7026,6 +6923,9 @@ class GPXTrackerController(NSObject):
             data = recovery.payload
             recovery_review_requested = bool(recovery.review_requested)
 
+        if self.current_project_file != record.path:
+            from cocoa_adventure_export import reset_adventure_export
+            reset_adventure_export(self)
         self._stop_project_media_watcher()
         old_audio_details_visible = bool(
             self.parameters.get("audio.enabled", False)
@@ -7421,7 +7321,7 @@ class GPXTrackerController(NSObject):
             "8. Press Edit to review the slide-show list. You can move, copy, delete, and edit rows, then save the list again. Unsaved table edits are regularly backed up and can be restored after an interruption.\n"
             "9. For later additions or corrections, press Update Control File instead of recreating the complete list. It checks map references, inventories all project media, and finds imported, newly discovered, missing, invalid, legacy, and changed items. The review keeps Add, Metadata, and Move as separate choices. Recommended additions start selected, other unclassified files remain unchecked, and unchecked absent files are remembered as deliberately excluded. Use the filters to reveal excluded files and add them later. Map images themselves are rendered in Map Generation. Choose Other Media deliberately rechecks otherwise current files; changed GPS can trigger a targeted place-name update.\n"
             "11. Audio is optional and new Adventures start with No Audio selected, which disables both music and narration. Use the +/− button to expand or collapse the remembered Audio details. Music uses the fixed audio folder; narration uses the fixed narration folder. Both playlist rows provide Choose, Create, Update, Edit, and folder controls. MUS rows control persistent music transport, PLY rows play a finite music selection and then resume the interrupted title, and NAR rows play finite narration sequences while the visuals continue. Narration can leave music unchanged, reduce it, or fade and pause it through Settings > Audio. Insert CTL rows for slide-show flow and timing. The a key toggles all audio. Normalize Video Audio remains available independently.\n"
-            "12. Adventure > PDF Summary creates a printable track report with optional map pages. The Advanced Interface also has a PDF Summary button near Start.\n"
+            "12. Adventure > Diary Export creates a PDF or editable Word track report with optional map pages. The Advanced Interface also has an Export button near Start.\n"
             "13. Update Metadata can add readable place names and, when selected, historical Open-Meteo weather. Weather is stored in sidecars and reused without repeating EXIF extraction or place lookup. During Time-Lapse the latest reached weather remains visible for up to one media-time hour.\n"
             "14. Press Start to begin at the start, or Continue to choose from up to twenty automatically saved checkpoints. The Continue table shows when playback stopped, the active medium or map, place, media date, and whether the entry is still usable. A checkpoint restores its stage, phase, Time-Lapse progress, and exact background-music title and position when those assets still exist. In Settings, At end chooses a black final slide, one complete replay, or continuous looping; Loop forever is the default and every replay begins with the title slide. The initial style is selected in Settings and defaults to Time-Lapse. During playback, t cycles forward and Shift-t backward through Time-Lapse, Blend, Fade, Switch, Expand, Collage, Quad, and Random.\n"
             "15. In the control-file editor, use the row-type filter or Reset Filter. The Previews popup offers Off, Small, Medium, and Large; thumbnails load progressively without blocking scrolling. Right-click photos or videos to Hide/Unhide them. CAPTION rows label the immediately following medium; FONT rows change following caption and header fonts. Press Choose in Start Slide Show to open this editor, then use Start Slide Show Here at the bottom or in the context menu to launch from an exact row. Jump to Show selects the latest player row and follows playback. While following, selecting one row jumps the running show there; editing a cell or selecting multiple rows stops following.\n"
@@ -7532,6 +7432,12 @@ class GPXTrackerController(NSObject):
             NSWorkspace.sharedWorkspace().activateFileViewerSelectingURLs_([
                 NSURL.fileURLWithPath_(str(path))
             ])
+
+    @objc.IBAction
+    def assignToStage_(self, _sender):
+        controller = self.gpx_editor_controller
+        if controller is not None and not controller.editor_close_finalized:
+            controller.assignToStage_(None)
 
     @objc.IBAction
     def saveSelectedTracksMenu_(self, _sender):
@@ -7856,6 +7762,9 @@ class GPXTrackerController(NSObject):
             elif mode in {"media_update_analysis", "media_update_commit"}:
                 self._cleanup_geolocations_temp_paths()
                 self._finish_geolocations_run("Aborted.", "Control-file update cancelled; project files were retained.")
+                if mode == "media_update_commit":
+                    self.control_update_locked_path = None
+                    self._restore_media_update_preview()
                 if mode == "media_update_analysis" and self.media_update_analysis_append:
                     self.media_update_pending_plan = None
                     self.media_update_analysis_append = False
@@ -7891,6 +7800,9 @@ class GPXTrackerController(NSObject):
             elif mode in {"media_update_analysis", "media_update_commit"}:
                 self._cleanup_geolocations_temp_paths()
                 self._finish_geolocations_run(status, "Control-file update failed; project files were retained.")
+                if mode == "media_update_commit":
+                    self.control_update_locked_path = None
+                    self._restore_media_update_preview()
                 if mode == "media_update_analysis" and self.media_update_analysis_append:
                     self.media_update_pending_plan = None
                     self.media_update_analysis_append = False
@@ -7906,6 +7818,33 @@ class GPXTrackerController(NSObject):
                 self._finish_geolocations_run(status, "Control-file and map creation failed.")
             else:
                 self._finish_geolocations_run(status, "Control-file creation failed.")
+            return
+        if status == "control_update_conflict" and mode == "media_update_commit":
+            self.control_update_locked_path = None
+            if getattr(self.control_file_update_plan, "simplification", None):
+                message = "The control file or its timing data changed. Reopen the editor to review the current file."
+                self._finish_geolocations_run(message, message)
+                self.media_update_plan = self.control_file_update_plan = None
+                return
+            self._finish_geolocations_run("The control file changed while preparing the update.",
+                                         "Control file changed. Checking the reviewed choices again...")
+            self._reanalyze_control_update()
+            return
+        if mode == "media_update_save":
+            path = getattr(self, "control_update_locked_path", None)
+            self.control_update_locked_path = None
+            if status != "success":
+                self._finish_geolocations_run(status, "Control-file edits were not saved.")
+                self._restore_media_update_preview()
+                return
+            if path == self.control_table_path:
+                self.control_table_file_signature = control_file_signature(path)
+                self.control_table_dirty = False
+                if self.control_table_recovery_timer is not None:
+                    self.control_table_recovery_timer.invalidate()
+                    self.control_table_recovery_timer = None
+            self._finish_geolocations_run("Saved editor changes.", "Checking the reviewed choices against the saved file...")
+            self._reanalyze_control_update()
             return
         if mode == "assistant_metadata":
             metadata_result = getattr(self, "assistant_metadata_result", {}) or {}
@@ -7979,7 +7918,8 @@ class GPXTrackerController(NSObject):
             self.set_status(summary)
             self._continue_adventure_processing(summary)
             self.refresh_section_status_indicators()
-            if bool(getattr(self, "discovered_media_generate_maps", True)):
+            if (bool(getattr(self, "discovered_media_generate_maps", True))
+                    and not (control_path is not None and control_path.is_file())):
                 self.performSelector_withObject_afterDelay_(
                     "startAutomaticMapGeneration:",
                     pending_imported_paths,
@@ -8005,6 +7945,10 @@ class GPXTrackerController(NSObject):
                 if result.get("route_context_repair"):
                     self.pending_slideshow_after_map_generation.update(
                         route_context_repair=True, validated_sources=result.get("validated_sources"))
+                if result.get("map_reference_repair"):
+                    self.pending_slideshow_after_map_generation.update(
+                        map_reference_repair=True, validated_sources=result.get("validated_sources"),
+                        original_control_text=result.get("original_control_text"))
             pending_imported_paths = list(
                 getattr(self, "automatic_map_pending_imported_paths", [])
             )
@@ -8161,7 +8105,7 @@ class GPXTrackerController(NSObject):
             if appended_analysis and review is not None and review.get("phase") == "reanalyzing":
                 self._finish_review_map_preparation()
                 return
-            if item_count == 0 and map_count == 0:
+            if item_count == 0 and map_count == 0 and not getattr(self.control_file_update_plan, "redundant_date_rows", ()):
                 track_plan = self.control_file_update_plan.track_maps if self.control_file_update_plan else None
                 if track_plan and track_plan.warning and "No slide show control file" not in track_plan.warning:
                     self.show_media_update_preview()
@@ -8189,11 +8133,26 @@ class GPXTrackerController(NSObject):
         if mode == "media_update_commit":
             combined_result = self.control_file_update_result
             result = combined_result.media if combined_result is not None else None
-            control_path = self._control_file_path()
-            if control_path is not None and control_path.exists():
-                self.load_slideshow_control_file(control_path, force_reload=True)
-            self.refresh_media_summary()
-            self.refresh_control_file_display()
+            self.control_update_locked_path = None
+            plan = getattr(self, "control_file_update_plan", None)
+            simplification = getattr(plan, "simplification", None)
+            if simplification:
+                model = self.committed_control_rows
+                self._install_committed_control_rows(retained_rows=simplification.retained_rows)
+                if model is not None and model[1] is not None:
+                    old_history = self.slideshow_resume_history
+                    source = (str(model[0]), *plan.media.control_signature)
+                    self.slideshow_resume_history = rebase_simplified_control_history(
+                        old_history, simplification, source, model[1])
+                    if self.slideshow_resume_history != old_history:
+                        self._update_slideshow_continue_button()
+                        self.mark_dirty()
+                self.media_update_plan = self.control_file_update_plan = None
+                self.start_async_project_status_refresh("control-file simplification")
+                message = "Control file simplified. No maps or media were regenerated."
+                self._finish_geolocations_run(message, message)
+                return
+            self._install_committed_control_rows()
             if result is None:
                 summary = "Control-file update completed."
             else:
@@ -8213,12 +8172,39 @@ class GPXTrackerController(NSObject):
                 )
                 if result.control_rows_pending:
                     summary += f" {result.control_rows_pending} control row(s) still need manual review."
+                if combined_result.date_rows_removed:
+                    summary += f" Removed {combined_result.date_rows_removed} redundant date row(s)."
                 if self.media_update_plan is not None and self.media_update_plan.control_file is None:
                     summary += " No control file exists yet; use Create to build the initial slide-show list."
-            self._finish_geolocations_run(summary, summary)
             self.start_async_project_status_refresh("control-file update")
+            self._finish_geolocations_run(summary, summary)
+            if combined_result is not None and combined_result.date_rows_removed:
+                # The review still contains the original row indexes. Rebase
+                # its other choices before allowing any further update.
+                self._reanalyze_control_update()
+                return
             request = getattr(self, "pending_slideshow_after_map_generation", None)
             if request and request.get("awaiting_review"):
+                old_text = request.pop("original_control_text", None)
+                if old_text and (path := self._control_file_path()) is not None:
+                    position = request.get("transient_resume_position")
+                    if position is None and request.get("continue_previous"):
+                        sources = request.get("validated_sources")
+                        signature = sources[1] if sources else None
+                        position = next((checkpoint for checkpoint in getattr(self, "slideshow_resume_history", ())
+                                         if checkpoint_matches_review_source(checkpoint, signature)),
+                                        None)
+                    if position is not None:
+                        try:
+                            rebased = rebase_map_review_checkpoint(position, old_text, path)
+                        except OSError:
+                            rebased = None
+                        if rebased is None:
+                            self.pending_slideshow_after_map_generation = None
+                            show_alert("Choose a new slideshow start position.",
+                                       "The reviewed control-file changes moved or removed the original start row.")
+                            return
+                        request["transient_resume_position"] = rebased
                 self.performSelector_withObject_afterDelay_("resumeSlideShowAfterMaps:", None, 0.0)
             return
         if mode == "places":
@@ -8286,7 +8272,7 @@ class GPXTrackerController(NSObject):
                 self.geolocations_cancel_button.setEnabled_(False)
             if self.geolocations_mode == "places":
                 self.set_status("Cancelling reverse geolocation...")
-            elif self.geolocations_mode in {"media_update_analysis", "media_update_commit"}:
+            elif self.geolocations_mode in {"media_update_analysis", "media_update_commit", "media_update_save"}:
                 self.set_status("Cancelling control-file update...")
             elif self.geolocations_mode == "video_normalization":
                 self.set_status("Cancelling video-audio normalization...")
@@ -8709,6 +8695,10 @@ class GPXTrackerController(NSObject):
                 self.gpx_editor_controller is not None
                 and self.gpx_editor_controller.selected_tracks()
             )
+        if action == "assignToStage:":
+            controller = self.gpx_editor_controller
+            return bool(controller is not None and not controller.editor_close_finalized
+                        and controller.can_assign_to_stage())
         return True
 
     @objc.python_method
@@ -9236,6 +9226,14 @@ class GPXTrackerController(NSObject):
         jump_to_show_button.setAutoresizingMask_(NSViewMaxXMargin | NSViewMinYMargin)
         content.addSubview_(jump_to_show_button)
 
+        visibility_popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(16, 62, 170, FIELD_HEIGHT), False)
+        visibility_popup.addItemsWithTitles_(["All Tracks", "Visible Tracks Only"])
+        visibility_popup.setTarget_(self)
+        visibility_popup.setAction_("controlTrackVisibilityFilterChanged:")
+        visibility_popup.setToolTip_("Filter by GPX track visibility without changing the control file or playback settings.")
+        content.addSubview_(visibility_popup)
+        self.control_track_visibility_popup = visibility_popup
+
         search_field = NSSearchField.alloc().initWithFrame_(NSMakeRect(700.0, 344.0, 180.0, FIELD_HEIGHT))
         search_field.setPlaceholderString_("Search control file")
         search_field.setFont_(NSFont.systemFontOfSize_(13.0))
@@ -9274,7 +9272,7 @@ class GPXTrackerController(NSObject):
         search_status.setAutoresizingMask_(NSViewMinXMargin | NSViewMinYMargin)
         content.addSubview_(search_status)
 
-        scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(16.0, 72.0, 948.0, 265.0))
+        scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(16.0, 96.0, 948.0, 241.0))
         scroll.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
         scroll.setHasVerticalScroller_(True)
         scroll.setHasHorizontalScroller_(True)
@@ -9294,6 +9292,7 @@ class GPXTrackerController(NSObject):
             "file_datetime": 128.0,
             "type": 65.0,
             "name": 230.0,
+            "track": 205.0,
             "time": 54.0,
             "gps": 138.0,
             "place": 300.0,
@@ -9305,6 +9304,9 @@ class GPXTrackerController(NSObject):
                 62.0 if column_id == "type" else (20.0 if column_id == "preview" else 45.0)
             )
             column.headerCell().setStringValue_(CONTROL_TABLE_TITLES[column_id])
+            if column_id == "track":
+                column.setEditable_(False)
+                column.setHeaderToolTip_("Track ownership from GPX. Hidden tracks can be included in slideshow Settings; this column does not disable rows.")
             if column_id == "preview":
                 image_cell = NSImageCell.alloc().init()
                 image_cell.setImageScaling_(NSImageScaleProportionallyUpOrDown)
@@ -9380,10 +9382,7 @@ class GPXTrackerController(NSObject):
             content.addSubview_(button)
             x += width + 8.0
 
-        hint = self._make_label(
-            "h: Help. Double-click: preview. Drag rows to reorder. Cmd-I: insert. Cmd-F/Shift-Cmd-F: search. Cmd-C/V/X/Z: edit.",
-            size=12.0,
-        )
+        hint = self._make_label(_CONTROL_TABLE_SHORTCUTS, size=12.0)
         hint.setFrame_(NSMakeRect(16.0, 8.0, 948.0, 16.0))
         hint.setAutoresizingMask_(NSViewWidthSizable)
         content.addSubview_(hint)
@@ -9407,7 +9406,7 @@ class GPXTrackerController(NSObject):
         """Return rows containing a case-insensitive control-file substring."""
         matches = control_table_search_indexes(self.control_table_rows, query)
         visible = set(self.control_table_view_model_indexes)
-        if self.control_table_filter_key != "all":
+        if self.control_table_filter_key != "all" or getattr(self, "control_table_visible_tracks_only", False):
             matches = [index for index in matches if index in visible]
         return matches
 
@@ -9450,6 +9449,7 @@ class GPXTrackerController(NSObject):
         selected_range = editor.selectedRange() if editor is not None else None
         row_index = self.control_table_search_matches[self.control_table_search_position]
         self._select_control_table_indexes([row_index])
+        self._publish_control_media_selection()
         self._scroll_control_table_model_row_to_visible(row_index)
         if self.control_table_window is not None and self.control_table_search_field is not None:
             self.control_table_window.makeFirstResponder_(self.control_table_search_field)
@@ -9498,10 +9498,54 @@ class GPXTrackerController(NSObject):
             self.control_table_rows,
             self.control_table_filter_key,
         )
+        self._refresh_control_track_ownership()
+        if self.control_table_visible_tracks_only:
+            self.control_table_view_model_indexes = [index for index in self.control_table_view_model_indexes
+                                                     if index not in self.control_table_hidden_track_rows]
         self.control_table_model_to_view_index = {
             model_index: view_index
             for view_index, model_index in enumerate(self.control_table_view_model_indexes)
         }
+
+    def _refresh_control_track_ownership(self):
+        from slideshow_stages import control_track_owners, track_identity
+        from track_types import track_ids
+
+        self.control_table_track_labels = {}
+        self.control_table_hidden_track_rows = set()
+        if not any(row.get("type") == "CTX" for row in self.control_table_rows):
+            return
+        editor = getattr(self, "gpx_editor_controller", None)
+        if editor is not None and not getattr(editor, "editor_close_finalized", False) and editor.tracks:
+            ids = track_ids(editor.tracks)
+            tracks = {track.nr: (ids.get(track.nr), track.name, track.hidden) for track in editor.tracks}
+        else:
+            summary_path = self._tracks_summary_json_path()
+            try:
+                summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path is not None else {}
+                tracks = {track_identity(row): (row.get("track_id"), row.get("track_name"), row.get("hidden"))
+                          for row in summary.get("tracks", [])}
+            except (OSError, ValueError, TypeError, AttributeError):
+                tracks = {}
+        lines = (serialize_slideshow_control_row(row) for row in self.control_table_rows)
+        for index, owner in enumerate(control_track_owners(lines)):
+            if owner not in tracks:
+                continue
+            track_id, name, hidden = tracks[owner]
+            self.control_table_track_labels[index] = " \N{MIDDLE DOT} ".join(
+                str(part) for part in (track_id, name, "Hidden track" if hidden else None) if part)
+            if hidden:
+                self.control_table_hidden_track_rows.add(index)
+
+    @objc.IBAction
+    def controlTrackVisibilityFilterChanged_(self, sender):
+        self.control_table_visible_tracks_only = sender.indexOfSelectedItem() == 1
+        self._reload_control_table()
+
+    @objc.python_method
+    def refresh_control_track_visibility(self):
+        if self.control_table_window is not None and self.control_table_window.isVisible():
+            self._reload_control_table()
 
     def control_table_model_index_for_view_row(self, view_index):
         try:
@@ -9530,6 +9574,7 @@ class GPXTrackerController(NSObject):
             for index in indexes
             if index in self.control_table_model_to_view_index
         )
+        previous = self.control_table_programmatic_selection
         self.control_table_programmatic_selection = True
         try:
             if not view_indexes:
@@ -9541,7 +9586,30 @@ class GPXTrackerController(NSObject):
                 mutable_selection.addIndex_(index)
             self.control_table_view.selectRowIndexes_byExtendingSelection_(mutable_selection, False)
         finally:
-            self.control_table_programmatic_selection = False
+            self.control_table_programmatic_selection = previous
+
+    def _publish_control_media_selection(self):
+        host = getattr(self, "adventure_map_host", None)
+        if host is None or self.control_table_path is None:
+            return
+        active = self._control_file_path()
+        if active is None or filename_comparison_key(active.resolve(strict=False)) != filename_comparison_key(
+            self.control_table_path.resolve(strict=False)
+        ):
+            return
+        paths = []
+        seen = set()
+        for index in self._selected_control_table_indexes():
+            row = self.control_table_rows[index]
+            if str(row.get("type", "")).upper() not in {"IMG", "VID"}:
+                continue
+            path = self.resolve_control_row_path(row)
+            if path is not None:
+                path = path.resolve(strict=False)
+                if path not in seen:
+                    paths.append(path)
+                    seen.add(path)
+        host.apply_control_media_selection(self, paths)
 
     def _snapshot_control_table(self):
         return [clone_slideshow_row(row) for row in self.control_table_rows]
@@ -9670,9 +9738,54 @@ class GPXTrackerController(NSObject):
         selected_model_indexes = self._selected_control_table_indexes()
         self._rebuild_control_table_view_index()
         if self.control_table_view is not None:
-            self.control_table_view.reloadData()
-            self._select_control_table_indexes(selected_model_indexes)
+            previous = self.control_table_programmatic_selection
+            self.control_table_programmatic_selection = True
+            try:
+                self.control_table_view.reloadData()
+                self._select_control_table_indexes(selected_model_indexes)
+            finally:
+                self.control_table_programmatic_selection = previous
         self._refresh_control_table_search(select_first=False)
+
+    @objc.python_method
+    def _control_table_update_locked(self):
+        return bool(self.control_table_path is not None
+                    and self.control_table_path == getattr(self, "control_update_locked_path", None))
+
+    @objc.python_method
+    def _install_committed_control_rows(self, *, retained_rows=None):
+        model, self.committed_control_rows = getattr(self, "committed_control_rows", None), None
+        if model is None:
+            return
+        path, signature, rows = model
+        if self.control_table_path != path or self.control_table_window is None or self.control_table_dirty:
+            return
+        table = self.control_table_view
+        scroll = table.visibleRect().origin if table is not None else None
+        selected_indexes = tuple(self._selected_control_table_indexes())
+        def key(row):
+            return (row.get("type"), row.get("name"))
+        selected = {key(self.control_table_rows[i]): i for i in selected_indexes
+                    if 0 <= i < len(self.control_table_rows)}
+        matches = {}
+        for i, row in enumerate(rows):
+            row_key = key(row)
+            if row_key in selected:
+                previous = matches.get(row_key, i)
+                matches[row_key] = min((previous, i), key=lambda n: abs(n - selected[row_key]))
+        self.control_table_rows = rows
+        self.control_table_undo_stack.clear()
+        self.control_table_redo_stack.clear()
+        self.control_table_file_signature = signature
+        self.control_table_pending_refresh = None
+        self._invalidate_control_preview_requests(clear_memory=True)
+        self.control_table_resolved_path_cache.clear()
+        self.control_table_file_datetime_cache.clear()
+        self._reload_control_table()
+        self._select_control_table_indexes(matches.values() if retained_rows is None else
+                                           [retained_rows[i] for i in selected_indexes if i in retained_rows])
+        if scroll is not None:
+            table.scrollPoint_(scroll)
 
     def resolve_control_row_path(self, row):
         name = str(row.get("name", "")).strip()
@@ -10096,6 +10209,12 @@ class GPXTrackerController(NSObject):
         if self.control_table_sync_enabled and isinstance(self.slideshow_live_state, dict):
             self._apply_slideshow_live_state()
         elif anchor_index is not None:
+            if anchor_index not in self.control_table_model_to_view_index:
+                visible = self.control_table_view_model_indexes
+                anchor_index = next((index for index in visible if index >= anchor_index),
+                                    visible[-1] if visible else None)
+            if anchor_index is None:
+                return
             self._select_control_table_indexes([anchor_index])
             self._scroll_control_table_model_row_to_visible(anchor_index)
 
@@ -10107,6 +10226,10 @@ class GPXTrackerController(NSObject):
 
     @objc.IBAction
     def resetControlTableFilter_(self, _sender):
+        self.control_table_visible_tracks_only = False
+        visibility_popup = getattr(self, "control_track_visibility_popup", None)
+        if visibility_popup is not None:
+            visibility_popup.selectItemAtIndex_(0)
         self._set_control_table_filter("all")
 
     def _set_control_table_sync_enabled(self, enabled, *, message=None):
@@ -10264,20 +10387,16 @@ class GPXTrackerController(NSObject):
             kind = "video" if row_type == "VID" else "image"
             time_text = str(row.get("time", ""))
             date_time_text = " ".join(part for part in (current_date, time_text) if part).strip()
-            sidecar_status, sidecar, _reason = validate_media_sidecar(path)
-            metadata = sidecar if sidecar_status == "available" and isinstance(sidecar, dict) else {}
-            sidecar_info = self.metadata_for_project_media_path(path)
             items.append({
                 "index": index,
                 "row": row,
                 "path": path,
                 "kind": kind,
-                "image": None,
                 "name": str(row.get("name", "")),
-                "time": date_time_text or str(sidecar_info.get("time", "")),
-                "gps": str(row.get("gps", "")) or str(sidecar_info.get("gps", "")),
-                "place": str(row.get("place", "")) or str(sidecar_info.get("place", "")),
-                "weather": compact_weather_summary(metadata),
+                "time": date_time_text,
+                "gps": str(row.get("gps", "")),
+                "place": str(row.get("place", "")),
+                "is_map": row_type not in {"IMG", "VID"},
             })
         return items
 
@@ -10443,11 +10562,14 @@ class GPXTrackerController(NSObject):
                 return True
         return False
 
-    def _request_discovered_media_weather_choice(self):
+    def _request_discovered_media_weather_choice(self, *, purpose=None):
         alert = NSAlert.alloc().init()
-        alert.setMessageText_("Add historical weather to new media?")
+        alert.setMessageText_("Add historical weather to report checkpoints?" if purpose else
+                              "Add historical weather to new media?")
+        information = ("Weather lookup sends checkpoint coordinates and times to Open-Meteo. " if purpose else
+                       "Weather lookup sends media coordinates and exposure times to Open-Meteo. ")
         alert.setInformativeText_(
-            "Weather lookup sends media coordinates and exposure times to Open-Meteo. "
+            information +
             "Free non-commercial access needs no account or API key. Customer access "
             "requires an Open-Meteo account, a suitable paid plan, and an API key. "
             "Open-Meteo attribution is required for either choice. "
@@ -10698,249 +10820,34 @@ class GPXTrackerController(NSObject):
             "sort_datetime": sort_datetime,
         }
 
-    def load_media_viewer_image(self, item):
-        if item is None or item.get("kind") != "image":
-            return
-        path = Path(item["path"])
-        cache_key = str(path)
-        if cache_key in self.media_viewer_image_cache:
-            item["image"] = self.media_viewer_image_cache[cache_key]
-            return
-        self.set_status(f"Loading image {path.name}...")
-        self.set_progress(0.0, 1.0)
-        image = NSImage.alloc().initWithContentsOfFile_(str(path))
-        self.set_progress(1.0, 1.0)
-        self.reset_progress()
-        self.set_status(f"Loaded image {path.name}")
-        self.media_viewer_image_cache[cache_key] = image
-        item["image"] = image
+    @objc.python_method
+    def adventure_media_viewer(self):
+        host = getattr(self, "adventure_map_host", None)
+        return shared_media_viewer(host if host is not None else self)
 
-    def current_media_viewer_item(self):
-        if not self.media_viewer_items:
-            return None
-        self.media_viewer_index = max(0, min(self.media_viewer_index, len(self.media_viewer_items) - 1))
-        item = self.media_viewer_items[self.media_viewer_index]
-        self.load_media_viewer_image(item)
-        return item
-
-    def stop_media_viewer_video(self):
-        """Pause and detach the embedded preview player safely."""
-        if self.media_viewer_video_player is not None:
-            try:
-                if hasattr(self.media_viewer_video_player, "cancelPendingPrerolls"):
-                    self.media_viewer_video_player.cancelPendingPrerolls()
-                self.media_viewer_video_player.pause()
-            except Exception:
-                pass
-        if self.media_viewer_video_view is not None:
-            try:
-                self.media_viewer_video_view.setPlayer_(None)
-                self.media_viewer_video_view.removeFromSuperview()
-            except Exception:
-                pass
-        self.media_viewer_video_player = None
-        self.media_viewer_video_view = None
-        self.media_viewer_video_path = None
-        self.media_viewer_video_preroll = None
-
-    def show_media_viewer_video(self, item):
-        """Show one paused video at its first frame with native controls."""
-        path = Path(item["path"]).resolve(strict=False)
-        if self.media_viewer_video_path == path and self.media_viewer_video_view is not None:
-            return
-        self.stop_media_viewer_video()
-        if (
-            not AVKIT_MEDIA_VIEWER_AVAILABLE
-            or AVPlayer is None
-            or AVPlayerView is None
-            or self.media_viewer_view is None
-        ):
-            return
-        player = AVPlayer.playerWithURL_(NSURL.fileURLWithPath_(str(path)))
-        bounds = self.media_viewer_view.bounds()
-        video_frame = NSMakeRect(
-            bounds.origin.x + 18.0,
-            bounds.origin.y + 120.0,
-            max(1.0, bounds.size.width - 36.0),
-            max(1.0, bounds.size.height - 138.0),
-        )
-        player_view = AVPlayerView.alloc().initWithFrame_(video_frame)
-        player_view.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
-        if hasattr(player_view, "setControlsStyle_"):
-            player_view.setControlsStyle_(AVPlayerViewControlsStyleInline)
-        if hasattr(player_view, "setShowsFullScreenToggleButton_"):
-            player_view.setShowsFullScreenToggleButton_(True)
-        player_view.setPlayer_(player)
-        self.media_viewer_view.addSubview_(player_view)
-        self.media_viewer_video_player = player
-        self.media_viewer_video_view = player_view
-        self.media_viewer_video_path = path
-        if CMTimeMake is not None:
-            try:
-                player.seekToTime_(CMTimeMake(0, 600))
-            except Exception:
-                pass
-        player.pause()
-        if hasattr(player, "prerollAtRate_completionHandler_"):
-            def preroll_finished(_finished):
-                if self.media_viewer_video_player is player:
-                    player.pause()
-
-            self.media_viewer_video_preroll = preroll_finished
-            try:
-                player.prerollAtRate_completionHandler_(1.0, preroll_finished)
-            except Exception:
-                self.media_viewer_video_preroll = None
-
-    def toggle_media_viewer_video_playback(self):
-        """Toggle the embedded video's play/pause state."""
-        player = self.media_viewer_video_player
-        if player is None:
-            return
-        try:
-            if float(player.rate()) > 0.0:
-                player.pause()
-            else:
-                player.play()
-        except Exception:
-            pass
-
-    def sync_control_table_to_media_viewer_item(self):
-        """Select the control row represented by the visible viewer item."""
-        row_index = media_viewer_control_row_index(
-            self.media_viewer_source,
-            self.media_viewer_items,
-            self.media_viewer_index,
-        )
-        if row_index is None:
-            return
-        self._select_control_table_indexes([row_index])
-        self._scroll_control_table_model_row_to_visible(row_index)
-
-    def update_media_viewer_content(self):
-        """Update image/video presentation and its originating table row."""
-        item = self.current_media_viewer_item()
-        if item is not None and item.get("kind") == "video":
-            self.show_media_viewer_video(item)
-        else:
-            self.stop_media_viewer_video()
-        self.sync_control_table_to_media_viewer_item()
-        if self.media_viewer_view is not None:
-            self.media_viewer_view.setNeedsDisplay_(True)
-
-    def update_media_viewer_title(self):
-        if self.media_viewer_window is None:
-            return
-        item = self.current_media_viewer_item()
-        if item is None:
-            self.media_viewer_window.setTitle_("Slide Show Media")
-            return
-        self.media_viewer_window.setTitle_(
-            f"Slide Show Media {self.media_viewer_index + 1}/{len(self.media_viewer_items)} - {Path(item['path']).name}"
-        )
-
-    def sorted_project_media_items(self, items):
-        def datetime_sort_value(item):
-            value = item.get("sort_datetime")
-            if value is None:
-                return float("inf")
-            try:
-                return value.timestamp()
-            except (AttributeError, OSError, OverflowError, ValueError):
-                return float("inf")
-
-        if self.media_viewer_sort_mode == "date":
-            return sorted(
-                items,
-                key=lambda item: (
-                    datetime_sort_value(item),
-                    item.get("sort_name", "").lower(),
-                ),
-            )
-        return sorted(items, key=lambda item: item.get("sort_name", str(item.get("name", "")).lower()))
-
-    def toggle_media_viewer_sort(self):
-        if self.media_viewer_source != "project" or not self.media_viewer_items:
-            self.set_status("Sort toggle is available for the Photos & Video Clips viewer.")
-            return
-        current_item = self.current_media_viewer_item()
-        current_path = Path(current_item["path"]) if current_item is not None else None
-        self.media_viewer_sort_mode = "date" if self.media_viewer_sort_mode == "filename" else "filename"
-        self.media_viewer_items = self.sorted_project_media_items(self.media_viewer_items)
-        if current_path is not None:
-            for index, item in enumerate(self.media_viewer_items):
-                if Path(item["path"]) == current_path:
-                    self.media_viewer_index = index
-                    break
-        self.update_media_viewer_title()
-        self.media_viewer_view.setNeedsDisplay_(True)
-        label = "photo creation date" if self.media_viewer_sort_mode == "date" else "filename"
-        self.set_status(f"Media viewer sorted by {label}.")
-
-    def show_media_viewer_item(self, index, items=None):
-        requested_index = int(index)
-        self.media_viewer_source = "project" if items is not None else "control"
-        self.media_viewer_items = list(items) if items is not None else self.control_media_items()
-        target_path = None
-        if 0 <= requested_index < len(self.media_viewer_items):
-            try:
-                target_path = Path(self.media_viewer_items[requested_index]["path"])
-            except (KeyError, TypeError):
-                target_path = None
-        if self.media_viewer_source == "project":
-            self.media_viewer_items = self.sorted_project_media_items(self.media_viewer_items)
-        if not self.media_viewer_items:
+    def show_media_viewer_item(self, index, items=None, *, control_items=None):
+        rows = list(items) if items is not None else (control_items if control_items is not None else self.control_media_items())
+        if not rows:
             show_alert("No media file is available for the selected row.")
             return
-        self.media_viewer_index = max(0, min(requested_index, len(self.media_viewer_items) - 1))
-        if target_path is not None:
-            for sorted_index, item in enumerate(self.media_viewer_items):
-                if Path(item["path"]) == target_path:
-                    self.media_viewer_index = sorted_index
-                    break
-        if self.media_viewer_window is None:
-            view = SlideShowMediaViewerView.alloc().initWithController_(self)
-            window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-                NSMakeRect(220.0, 140.0, 960.0, 640.0),
-                NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable,
-                NSBackingStoreBuffered,
-                False,
-            )
-            window.setReleasedWhenClosed_(False)
-            window.setContentAspectRatio_(NSMakeSize(3.0, 2.0))
-            close_button = self._make_button("Close", "closeMediaViewer:")
-            close_button.setFrame_(NSMakeRect(12.0, 10.0, 82.0, FIELD_HEIGHT))
-            close_button.setAutoresizingMask_(0)
-            content = NSView.alloc().initWithFrame_(window.contentView().bounds())
-            content.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
-            view.setFrame_(NSMakeRect(0.0, FIELD_HEIGHT + 18.0, content.bounds().size.width, content.bounds().size.height - FIELD_HEIGHT - 18.0))
-            view.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
-            content.addSubview_(view)
-            content.addSubview_(close_button)
-            window.setContentView_(content)
-            delegate = SlideShowMediaViewerDelegate.alloc().initWithController_(self)
-            window.setDelegate_(delegate)
-            self.media_viewer_window = window
-            self.media_viewer_view = view
-            self.media_viewer_delegate = delegate
-        self.update_media_viewer_title()
-        self.update_media_viewer_content()
-        self.media_viewer_view.hint_until = time.time() + 3.0
-        self.media_viewer_view.setNeedsDisplay_(True)
-        if self.media_viewer_hint_timer is not None:
-            self.media_viewer_hint_timer.invalidate()
-        self.media_viewer_hint_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-            3.05, self, "hideMediaViewerHint:", None, False
-        )
-        self.media_viewer_window.makeKeyAndOrderFront_(None)
-        self.media_viewer_window.makeFirstResponder_(self.media_viewer_view)
+        control_path = self.control_table_path if items is None else None
+        control_rows = self.control_table_rows if control_path is not None else None
 
-    @objc.IBAction
-    def hideMediaViewerHint_(self, _sender):
-        self.media_viewer_hint_timer = None
-        if self.media_viewer_view is not None:
-            self.media_viewer_view.hint_until = 0.0
-            self.media_viewer_view.setNeedsDisplay_(True)
+        def select(item):
+            if control_rows is None or self.control_table_path != control_path or self.control_table_rows is not control_rows:
+                return
+            row = item["index"]
+            if not (0 <= row < len(control_rows)) or control_rows[row] is not item["row"]:
+                return
+            self._select_control_table_indexes([row])
+            self._scroll_control_table_model_row_to_visible(row)
+            host = getattr(self, "adventure_map_host", None)
+            if host is not None:
+                host.apply_control_media_selection(self, [] if item.get("is_map") else [item["path"]])
+
+        self.adventure_media_viewer().show_items(
+            rows, index, sortable=items is not None, selection_callback=select if control_rows is not None else None,
+        )
         NSApp().activateIgnoringOtherApps_(True)
 
     @objc.IBAction
@@ -10948,12 +10855,13 @@ class GPXTrackerController(NSObject):
         indexes = self._selected_control_table_indexes()
         if not indexes:
             return
-        media_indexes = [item["index"] for item in self.control_media_items()]
+        items = self.control_media_items()
+        media_indexes = [item["index"] for item in items]
         selected_index = next((index for index in indexes if index in media_indexes), None)
         if selected_index is None:
             show_alert("Selected row has no associated media file.")
             return
-        self.show_media_viewer_item(media_indexes.index(selected_index))
+        self.show_media_viewer_item(media_indexes.index(selected_index), control_items=items)
 
     def selectedControlRowsHaveViewableFiles(self):
         """Return whether the current table selection resolves to a file."""
@@ -10996,6 +10904,8 @@ class GPXTrackerController(NSObject):
     @objc.IBAction
     def editSelectedCaption_(self, _sender):
         """Edit multiline caption text and placement without exposing escapes."""
+        if self._control_table_update_locked():
+            return
         indexes = self._selected_control_table_indexes()
         if len(indexes) != 1:
             return
@@ -11054,6 +10964,8 @@ class GPXTrackerController(NSObject):
     @objc.IBAction
     def toggleHiddenControlRows_(self, _sender):
         """Hide or restore selected image/video rows without deleting them."""
+        if self._control_table_update_locked():
+            return
         media_indexes = [
             index for index in self._selected_control_table_indexes()
             if 0 <= index < len(self.control_table_rows)
@@ -11116,6 +11028,12 @@ class GPXTrackerController(NSObject):
         if not 0 <= row_index < len(lines):
             show_alert("The selected control-file row is no longer available.")
             return
+        if row_index in getattr(self, "control_table_hidden_track_rows", ()) and not self.parameters.get(
+            "slideshow.include_hidden_tracks", False
+        ):
+            show_alert("This row belongs to a hidden track.",
+                       "Show the track in the Track Editor, or enable Include hidden tracks in slideshow in Settings.")
+            return
         try:
             control_stat = control_path.stat()
         except OSError as exc:
@@ -11163,33 +11081,13 @@ class GPXTrackerController(NSObject):
         NSWorkspace.sharedWorkspace().activateFileViewerSelectingURLs_(urls)
         self.set_status(f"Opened Finder with {len(paths)} selected file(s).")
 
-    @objc.IBAction
-    def closeMediaViewer_(self, _sender):
-        self.close_media_viewer()
-
     def close_media_viewer(self):
-        if self.media_viewer_hint_timer is not None:
-            self.media_viewer_hint_timer.invalidate()
-            self.media_viewer_hint_timer = None
-        if self.media_viewer_window is not None:
-            self.stop_media_viewer_video()
-            self.media_viewer_window.orderOut_(None)
-
-    def show_previous_control_media(self):
-        if not self.media_viewer_items:
-            return
-        self.media_viewer_index = (self.media_viewer_index - 1) % len(self.media_viewer_items)
-        self.update_media_viewer_title()
-        self.update_media_viewer_content()
-
-    def show_next_control_media(self):
-        if not self.media_viewer_items:
-            return
-        self.media_viewer_index = (self.media_viewer_index + 1) % len(self.media_viewer_items)
-        self.update_media_viewer_title()
-        self.update_media_viewer_content()
+        if self.media_viewer is not None:
+            self.media_viewer.close_(None)
 
     def move_control_rows_by_drag(self, drop_row):
+        if self._control_table_update_locked():
+            return False
         indexes = sorted(index for index in self.control_table_drag_indexes if 0 <= index < len(self.control_table_rows))
         self.control_table_drag_indexes = []
         if not indexes:
@@ -11240,6 +11138,145 @@ class GPXTrackerController(NSObject):
             control_lines=control_lines,
         )
 
+    @objc.python_method
+    def _set_control_simplification_hint(self, message=""):
+        label = getattr(self, "control_table_hint_label", None)
+        if label is not None:
+            label.setStringValue_(message or _CONTROL_TABLE_SHORTCUTS)
+            label.setToolTip_(
+                f"{message}\n\n{_CONTROL_TABLE_SHORTCUTS}" if message else _CONTROL_TABLE_SHORTCUTS
+            )
+
+    @objc.python_method
+    def _control_simplification_gpx_dirty(self):
+        embedded = getattr(getattr(self, "adventure_map_host", None), "gpx_controller", None)
+        if embedded is None:
+            embedded = getattr(self, "gpx_editor_controller", None)
+        return bool(getattr(embedded, "dirty", False))
+
+    @objc.python_method
+    def _queue_open_control_simplification(self, lines):
+        from slideshow_stages import has_deprecated_track_rows
+
+        signature = self.control_table_file_signature
+        pending = getattr(self, "open_control_simplification_request", None)
+        if (signature and Path(signature[0]).suffix.lower() == ".lst"
+                and (pending is None or pending[0] != signature)
+                and signature != getattr(self, "open_control_simplification_inflight", None)
+                and has_deprecated_track_rows(str(line).strip() for line in lines)):
+            if self.control_table_dirty:
+                self._set_control_simplification_hint(
+                    "Save or revert the control-file edits before reviewing older track rows."
+                )
+                return
+            if signature in _checked_control_simplifications:
+                self._set_control_simplification_hint("The cleanup review for this file was already offered this session.")
+                return
+            self.open_control_simplification_request = (signature, None)
+            self._set_control_simplification_hint("Checking older track rows for safe cleanup...")
+            self.performSelector_withObject_afterDelay_("offerOpenControlSimplification:", None, 0.1)
+
+    def offerOpenControlSimplification_(self, _sender):
+        request = getattr(self, "open_control_simplification_request", None)
+        if request is None:
+            return
+        signature, result = request
+        path = Path(signature[0])
+        if (getattr(self, "lifecycle_retired", False)
+                or path != self.control_table_path or signature != self.control_table_file_signature
+                or self.control_table_window is None or not self.control_table_window.isVisible()
+                or signature in _checked_control_simplifications):
+            self.open_control_simplification_request = None
+            return
+        if self.control_table_dirty:
+            self.open_control_simplification_request = None
+            self._set_control_simplification_hint(
+                "Save or revert the control-file edits before reviewing older track rows."
+            )
+            return
+        waiting = ""
+        if self._control_simplification_gpx_dirty():
+            # The saved track timeline cannot prove equivalence for unsaved edits.
+            self.open_control_simplification_request = (signature, None)
+            waiting = "Waiting for GPX edits to be saved before checking older track rows."
+        elif slideshow_process_is_running(getattr(self, "slideshow_process", None)):
+            waiting = "Stop the slideshow to review older track rows."
+        elif (self.geolocations_running
+                or getattr(self, "slideshow_dependency_preflight_running", False)
+                or getattr(self, "media_review_map_preparation", None)
+                or getattr(self, "media_update_analysis_append", False)
+                or getattr(self, "pending_slideshow_after_map_generation", None)
+                or (self.media_update_preview_window is not None and self.media_update_preview_window.isVisible())):
+            waiting = "Waiting for the current control-file or map operation before reviewing older track rows."
+        elif result == _RECHECK_CONTROL_AFTER_STATUS:
+            if self.project_status_pending:
+                waiting = "Waiting for project status before retrying the cleanup check..."
+            else:
+                result = None
+        if waiting:
+            self._set_control_simplification_hint(waiting)
+            self.performSelector_withObject_afterDelay_("offerOpenControlSimplification:", None, 0.5)
+            return
+        self.open_control_simplification_request = None
+        if control_file_signature(path) != signature:
+            self._set_control_simplification_hint("The control file changed on disk. Reopen it to check the current rows.")
+            return
+        if result is not None:
+            plan, *errors = result
+            if plan is not None and plan.media.control_signature == signature[1:]:
+                self.media_update_plan = plan.media
+                self.control_file_update_plan = plan
+                if self.show_media_update_preview():
+                    _checked_control_simplifications.add(signature)
+                    self._set_control_simplification_hint()
+            elif errors and errors[0]:
+                self._set_control_simplification_hint(f"Could not check older track rows: {errors[0]}")
+            elif getattr(self, "project_status_pending", False):
+                # If preparation is making the inputs current, retry once it ends.
+                self.open_control_simplification_request = (signature, _RECHECK_CONTROL_AFTER_STATUS)
+                self._set_control_simplification_hint("Waiting for project status before retrying the cleanup check...")
+                self.performSelector_withObject_afterDelay_("offerOpenControlSimplification:", None, 0.5)
+            else:
+                self._set_control_simplification_hint(
+                    "Older rows kept: no safe cleanup was found with the current saved track data."
+                )
+            return
+        gpx = self._current_single_gpx_path()
+        summary = self._tracks_summary_json_path()
+        if not gpx or not summary:
+            self._set_control_simplification_hint(
+                "Checking older track rows requires a saved GPX and its track summary."
+            )
+            return
+        self._set_control_simplification_hint("Checking older track rows for safe cleanup...")
+        project = self.current_project_dir or path.parent
+        token = getattr(self, "open_control_simplification_generation", 0) + 1
+        self.open_control_simplification_generation = token
+        self.open_control_simplification_inflight = signature
+        self.open_control_simplification_token = token
+
+        def analyze():
+            try:
+                result = (analyze_open_control_simplification(project, path, summary, gpx),)
+            except Exception as exc:
+                result = (None, str(exc) or type(exc).__name__)
+            self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                "openControlSimplificationReady:", (signature, token, result), False)
+
+        self.control_simplification_thread = threading.Thread(
+            target=analyze, name="control-file-simplification", daemon=True)
+        self.control_simplification_thread.start()
+
+    def openControlSimplificationReady_(self, result):
+        signature, token, outcome = result
+        if token != getattr(self, "open_control_simplification_token", None):
+            return
+        self.open_control_simplification_inflight = self.open_control_simplification_token = None
+        pending = getattr(self, "open_control_simplification_request", None)
+        if pending is None or pending[0] == tuple(signature):
+            self.open_control_simplification_request = (tuple(signature), tuple(outcome))
+            self.offerOpenControlSimplification_(None)
+
     def load_slideshow_control_file(self, control_file_path, force_reload=False):
         path = Path(control_file_path).expanduser().resolve(strict=False)
         recovery_path = control_table_recovery_path(path)
@@ -11253,12 +11290,16 @@ class GPXTrackerController(NSObject):
             not force_reload
             and same_loaded_path
             and self.control_table_window is not None
-            and not self.control_table_dirty
-            and not recovery_is_newer
-            and current_signature is not None
-            and current_signature == self.control_table_file_signature
+            and (self.control_table_dirty or (
+                not recovery_is_newer and current_signature is not None
+                and current_signature == self.control_table_file_signature
+            ))
         ):
             self._show_control_table_window(path)
+            self._queue_open_control_simplification(
+                serialize_slideshow_control_row(row) for row in self.control_table_rows
+                if row.get("type") in {"CTX", "BEF", "AFT"}
+            )
             return True
 
         source_path = path
@@ -11308,12 +11349,14 @@ class GPXTrackerController(NSObject):
             for row in self.control_table_rows
         )
         self._show_control_table_window(path)
+        self._set_control_simplification_hint()
         self.control_table_pending_refresh = (path, tuple(lines))
         self.performSelector_withObject_afterDelay_(
             "refreshControlFileDisplayAfterOpen:",
             None,
             0.01,
         )
+        self._queue_open_control_simplification(lines)
         return True
 
     def place_name_from_sidecar_for_row(self, row):
@@ -11361,6 +11404,8 @@ class GPXTrackerController(NSObject):
 
     def update_place_names_from_sidecars(self, overwrite=False):
         """Merge newly reverse-geocoded place names into the editable control table."""
+        if self._control_table_update_locked():
+            return None
         control_file_path = self._control_file_path()
         if control_file_path is None:
             return 0
@@ -11408,6 +11453,8 @@ class GPXTrackerController(NSObject):
             table.setNeedsDisplay_(True)
 
     def update_control_table_cell(self, row_index, column_id, value):
+        if self._control_table_update_locked():
+            return
         if row_index < 0 or row_index >= len(self.control_table_rows):
             return
         current = str(self.control_table_rows[row_index].get(column_id, ""))
@@ -11476,6 +11523,8 @@ class GPXTrackerController(NSObject):
     @objc.IBAction
     def insertControlRow_(self, _sender):
         """Insert an empty directive row and begin editing its Type cell."""
+        if self._control_table_update_locked():
+            return
         indexes = self._selected_control_table_indexes()
         insert_at = indexes[-1] + 1 if indexes else len(self.control_table_rows)
         self._push_control_table_undo()
@@ -11565,7 +11614,7 @@ class GPXTrackerController(NSObject):
             "without displaying another map. Following media belongs to that context.\n\n"
             "internal_id is the track's permanent identifier within the GPX document. "
             "It is saved in the GPX extensions and is not the table row, editable "
-            "Track Number, Stage number, or displayed Track ID (such as 7c). "
+            "Sort Order, Stage Number, or displayed Track ID (such as 7c). "
             "Sorting, renumbering, and hiding tracks do not change it; deleted IDs "
             "are not reused for other tracks. Keep generated internal_id values "
             "unless intentionally changing the track association. Manage track "
@@ -11599,8 +11648,11 @@ class GPXTrackerController(NSObject):
             "Shared stages:\n"
             "New lists follow Track Table order. #Map starts a consecutive stage block; "
             "#Track: internal_id=N selects its member without displaying another map. "
-            "Optional relations before, after, between, adjacent_before, and adjacent_after "
-            "hold the route while the associated media plays. These structural rows cannot repeat. "
+            "Photos before the track starts or after it ends hold the walker in place. "
+            "Photos without a usable time do not advance it. The capture time and control-file order stay unchanged. "
+            "Older relation markers and MapBefore/MapAfter rows still play. On opening a list, "
+            "myCamino may offer safe changes in Review Control File Updates; Cancel leaves the file alone. "
+            "Structural rows cannot repeat. "
             "A later return to the same Stage shows its shared map again. Legacy date/map lists "
             "remain playable without these rows."
         )
@@ -11835,6 +11887,8 @@ class GPXTrackerController(NSObject):
 
     @objc.IBAction
     def moveControlRowsUp_(self, _sender):
+        if self._control_table_update_locked():
+            return
         indexes = self._selected_control_table_indexes()
         if not indexes or indexes[0] == 0:
             return
@@ -11846,6 +11900,8 @@ class GPXTrackerController(NSObject):
 
     @objc.IBAction
     def moveControlRowsDown_(self, _sender):
+        if self._control_table_update_locked():
+            return
         indexes = self._selected_control_table_indexes()
         if not indexes or indexes[-1] >= len(self.control_table_rows) - 1:
             return
@@ -11857,6 +11913,8 @@ class GPXTrackerController(NSObject):
 
     @objc.IBAction
     def copyControlRows_(self, _sender):
+        if self._control_table_update_locked():
+            return
         indexes = self._selected_control_table_indexes()
         if not indexes:
             return
@@ -11884,6 +11942,8 @@ class GPXTrackerController(NSObject):
 
     @objc.IBAction
     def pasteControlRows_(self, _sender):
+        if self._control_table_update_locked():
+            return
         pasteboard = NSPasteboard.generalPasteboard()
         text = pasteboard.stringForType_(NSPasteboardTypeString)
         if text is None:
@@ -11904,6 +11964,8 @@ class GPXTrackerController(NSObject):
 
     @objc.IBAction
     def deleteControlRows_(self, _sender):
+        if self._control_table_update_locked():
+            return
         indexes = self._selected_control_table_indexes()
         if not indexes:
             return
@@ -11915,6 +11977,8 @@ class GPXTrackerController(NSObject):
 
     @objc.IBAction
     def undoControlTable_(self, _sender):
+        if self._control_table_update_locked():
+            return
         if not self.control_table_undo_stack:
             return
         self.control_table_redo_stack.append(self._snapshot_control_table())
@@ -11924,6 +11988,8 @@ class GPXTrackerController(NSObject):
 
     @objc.IBAction
     def redoControlTable_(self, _sender):
+        if self._control_table_update_locked():
+            return
         if not self.control_table_redo_stack:
             return
         self.control_table_undo_stack.append(self._snapshot_control_table())
@@ -11937,6 +12003,8 @@ class GPXTrackerController(NSObject):
 
     def _save_control_table_changes(self, *, show_errors=True):
         """Save the editable control table and return whether it succeeded."""
+        if self._control_table_update_locked():
+            return False
         if self.control_table_path is None:
             show_alert("No slide show control file is loaded.")
             return False
@@ -12063,6 +12131,10 @@ class GPXTrackerController(NSObject):
             return True
         if self.control_table_window is not None:
             self.control_table_window.makeFirstResponder_(None)
+        return self._confirm_save_for_control_update() and self._save_control_table_changes()
+
+    @objc.python_method
+    def _confirm_save_for_control_update(self):
         alert = NSAlert.alloc().init()
         alert.setMessageText_("Save control-file edits before updating media?")
         alert.setInformativeText_(
@@ -12070,12 +12142,12 @@ class GPXTrackerController(NSObject):
         )
         alert.addButtonWithTitle_("Save and Continue")
         alert.addButtonWithTitle_("Cancel")
-        if int(alert.runModal()) != 1000:
-            return False
-        return self._save_control_table_changes()
+        return int(alert.runModal()) == 1000
 
     @objc.IBAction
     def revertControlTable_(self, _sender):
+        if self._control_table_update_locked():
+            return
         if self.control_table_path is None:
             show_alert("No slide show control file is loaded.")
             return
@@ -12089,6 +12161,9 @@ class GPXTrackerController(NSObject):
             return
         if self.control_table_window is not None:
             self.control_table_window.orderOut_(None)
+        if (getattr(getattr(self, "control_file_update_plan", None), "simplification", None)
+                and not self.geolocations_running):
+            self.cancelMediaUpdatePreview_(None)
         if self.music_directive_help_window is not None:
             self.music_directive_help_window.orderOut_(None)
         if self.control_directive_help_window is not None:
@@ -12545,6 +12620,8 @@ class GPXTrackerController(NSObject):
         self.project_dir_field.setStringValue_(str(resolved))
         previous_project_dir = self.current_project_dir
         self.current_project_dir = resolved
+        if previous_project_dir != resolved and getattr(self, "media_viewer", None) is not None:
+            self.media_viewer.reset()
         try:
             os.chdir(resolved)
         except OSError as exc:
@@ -13031,6 +13108,7 @@ class GPXTrackerController(NSObject):
             "background_color": parameter_values["trackmaps.background_color"],
             "title_color": parameter_values["trackmaps.title_color"],
             "map_provider": parameter_values["maps.output_provider"],
+            "geoapify_style": parameter_values.get("maps.output_geoapify_style", "osm-bright"),
             "map_credential_id": parameter_values["maps.credential_id"],
             "custom_map_url": parameter_values["maps.custom_url"],
             "custom_map_attribution": parameter_values["maps.custom_attribution"],
@@ -13062,6 +13140,7 @@ class GPXTrackerController(NSObject):
             self._control_file_base_name(),
             self.parameters,
         )
+    @cache_job(lambda: DEFAULT_TILE_CACHE_DIR)
     def _generate_missing_project_maps_worker(
         self,
         *,
@@ -13083,7 +13162,7 @@ class GPXTrackerController(NSObject):
         failures = []
         created_paths = []
         required_names = (
-            {Path(str(name)).name.casefold() for name in required_map_names}
+            {filename_comparison_key(Path(str(name)).name, case_sensitive=False) for name in required_map_names}
             if required_map_names is not None
             else None
         )
@@ -13099,6 +13178,10 @@ class GPXTrackerController(NSObject):
         current_map_names = set()
         control_review_required = False
         route_context_repair = False
+        authored_text = playback_text = None
+        projected_issues = None
+        validation_context = None
+        include_hidden = bool(self.parameters.get("slideshow.include_hidden_tracks", False))
         skip_remaining_maps = bool(
             media_only
             and str(self.parameters.get("maps.output_provider", "osm")) == "osm"
@@ -13159,35 +13242,64 @@ class GPXTrackerController(NSObject):
                         f"Left {len(reconciliation_report.ambiguous)} ambiguous map sidecar(s) "
                         "for normal regeneration."
                     )
-                relink_report = relink_numbered_track_assets(
-                    context,
-                    project_dir=self.current_project_dir,
-                )
-                if relink_report.relinked:
-                    report(
-                        f"Relinked {len(relink_report.relinked)} existing map image(s) "
-                        "to the current track numbers without rendering."
+                if required_names is None:
+                    relink_report = relink_numbered_track_assets(
+                        context,
+                        project_dir=self.current_project_dir,
                     )
-                if relink_report.skipped:
-                    report(
-                        f"Could not safely relink {len(relink_report.skipped)} map asset(s); "
-                        "they remain selected for normal map maintenance."
-                    )
-                    for reason in relink_report.skipped[:3]:
-                        report(f"  {reason}")
-            removed = self._cleanup_obsolete_track_map_files(context)
+                    if relink_report.relinked:
+                        report(
+                            f"Relinked {len(relink_report.relinked)} existing map image(s) "
+                            "to the current track assets without rendering."
+                        )
+                    if relink_report.skipped:
+                        report(
+                            f"No safe reusable match for {len(relink_report.skipped)} map asset(s). "
+                            "Only required missing or outdated maps will be generated."
+                        )
+                        for reason in relink_report.skipped[:3]:
+                            report(f"  {reason}")
+            # A focused playback repair must not prune maps outside its scope.
+            removed = self._cleanup_obsolete_track_map_files(context) if required_names is None else []
             if removed:
                 report(f"Removed {len(removed)} obsolete map file(s).")
-            update_numbers = self._track_map_update_numbers(gpx_path, context)
-            current_map_names.add(Path(context["overview_path"]).name.casefold())
+            candidate_summary = Path(context["table_json_path"]).resolve(strict=False)
+            if required_names is not None:
+                execute_map_variants_from_context(context, selected_track_numbers=[])
+                authored_text = control_path.read_text(encoding="utf-8")
+                playback_text = authored_text
+                if candidate_summary.is_file():
+                    playback_text, obsolete = playback_map_repair_target(
+                        project_dir, control_path, candidate_summary, authored_text, required_map_names,
+                        include_hidden=include_hidden,
+                    )
+                    if obsolete:
+                        report(f"Preparing current stage maps for {len(obsolete)} outdated control-file references.")
+                validation_context = {**context, "include_hidden_tracks": include_hidden}
+
+            current_map_names.add(filename_comparison_key(Path(context["overview_path"]).name, case_sensitive=False))
             for track in context.get("tracks", []):
                 for key in ("track_plot_image_filename", "track_plot_time_lapse_image_filename"):
                     if track.get(key):
-                        current_map_names.add(Path(track[key]).name.casefold())
-            update_numbers, unknown_names = select_map_repair_numbers(context, update_numbers, required_names)
-            if unknown_names:
-                report("Some control-file map names differ from the current map plan. "
-                       "Checking all missing or stale current maps before reviewing references.")
+                        current_map_names.add(filename_comparison_key(Path(track[key]).name, case_sensitive=False))
+            if playback_text != authored_text:
+                from slideshow_stages import StageRoutesIncomplete
+                try:
+                    projected_issues = slideshow_dependency_issues(playback_text, trackimages_dir, validation_context)
+                except StageRoutesIncomplete:
+                    projected_issues = {"maps": []}
+                # Stage and individual backgrounds use the reviewed plan below.
+                overview = filename_comparison_key(Path(context["overview_path"]).name, case_sensitive=False)
+                update_numbers = [0] if overview in {
+                    filename_comparison_key(name, case_sensitive=False) for name in projected_issues["maps"]
+                } else []
+            else:
+                update_numbers, unknown_names = select_map_repair_numbers(
+                    context, self._track_map_update_numbers(gpx_path, context), required_names,
+                )
+                if unknown_names:
+                    report("Some control-file map names differ from the current map plan. "
+                           "Checking missing or stale current maps before reviewing references.")
             include_overview = 0 in update_numbers
             track_numbers = [number for number in update_numbers if number > 0]
             public_osm_automatic = (
@@ -13215,7 +13327,8 @@ class GPXTrackerController(NSObject):
                         "time-lapse": self._track_map_parameter_signature("time-lapse"),
                     },
                     progress_callback=paired_progress,
-                )
+                    write_summary=required_names is None,
+                ) if required_names is None or update_numbers else {}
                 created_paths.extend(result.get("created_paths", []))
                 if public_osm_automatic:
                     message = (
@@ -13232,7 +13345,6 @@ class GPXTrackerController(NSObject):
                 failures.append({"filename": "GPX maps", "error": str(exc)})
                 skip_remaining_maps = True
                 report(f"Stopped further map downloads after a provider failure: {exc}")
-            candidate_summary = Path(context["table_json_path"]).resolve(strict=False)
             if candidate_summary.is_file():
                 tracks_summary_path = candidate_summary
 
@@ -13255,19 +13367,32 @@ class GPXTrackerController(NSObject):
         )
         if required_names is not None:
             media_options["requested_filenames"] = required_names
+        if playback_text is not None and not failures:
+            from slideshow_stages import StageRoutesIncomplete
+            try:
+                issues = (projected_issues if projected_issues is not None
+                          else slideshow_dependency_issues(playback_text, trackimages_dir, validation_context))
+            except StageRoutesIncomplete:
+                issues = {"maps": []}
+            media_options["requested_filenames"] = {
+                filename_comparison_key(name, case_sensitive=False) for name in issues["maps"]
+            }
+            media_options["playback_repair"] = True
         plan = project_map_plan_from_sidecars(
             project_dir,
             control_path,
             tracks_summary_path=tracks_summary_path,
             sort_date_sections_by_tracks=self._use_track_order(),
             media_map_options=media_options,
-            infer_gps_from_tracks=tracks_summary_path is not None,
+            infer_gps_from_tracks=tracks_summary_path is not None and playback_text is None,
             place_equivalence_m=self.parameters["locations.reuse_radius_m"],
+            authored_control_text=playback_text,
         )
-        removed_media = self._cleanup_obsolete_media_map_files(
-            plan,
-            trackimages_dir,
-        )
+        if playback_text is not None and getattr(plan, "tracks_summary", None) is not None:
+            plan.stage_map_specs.extend(playback_track_map_specs(plan, playback_text,
+                                        media_options["requested_filenames"], media_options))
+        removed_media = (self._cleanup_obsolete_media_map_files(plan, trackimages_dir)
+                         if required_names is None else [])
         if removed_media:
             report(f"Removed {len(removed_media)} obsolete media map file(s).")
         created_paths.extend(
@@ -13281,45 +13406,61 @@ class GPXTrackerController(NSObject):
         # A successful renderer return is not evidence that authored dependencies
         # were repaired. In particular, old filenames may require user review.
         if required_names is not None and not failures:
-            control_text = control_path.read_text(encoding="utf-8")
+            control_text = playback_text if playback_text is not None else control_path.read_text(encoding="utf-8")
+            if authored_text is not None and authored_text != control_path.read_text(encoding="utf-8"):
+                raise ValueError("The control file changed while preparing maps. Please start the slide show again.")
+            reviewed_references = authored_text is not None and control_text != authored_text
             from slideshow_stages import StageRoutesIncomplete
             try:
-                remaining = (slideshow_dependency_issues(control_text, trackimages_dir,
-                             {**context, "include_hidden_tracks": bool(self.parameters.get("slideshow.include_hidden_tracks", False))})["maps"]
-                             if context is not None else missing_control_map_assets(control_text, trackimages_dir))
+                result = (slideshow_dependency_issues(control_text, trackimages_dir, validation_context)
+                          if context is not None else {"maps": missing_control_map_assets(control_text, trackimages_dir)})
+                remaining = result["maps"]
+                if reviewed_references:
+                    failures.extend({"filename": name, "error": "Current derived track data is required before playback."}
+                                    for name in result.get("derived", ()))
             except StageRoutesIncomplete as exc:
                 remaining = []
                 control_review_required = route_context_repair = True
                 report(str(exc))
             external_references = {
-                path.name.casefold()
+                filename_comparison_key(path.name, case_sensitive=False)
                 for path in referenced_control_map_assets(control_text, trackimages_dir)
                 if not path.resolve(strict=False).is_relative_to(trackimages_dir.resolve(strict=False))
             }
             for spec in [*plan.media_map_specs, *getattr(plan, "stage_map_specs", ())]:
                 name = spec.get("filename")
                 if name:
-                    current_map_names.update((Path(name).name.casefold(), time_lapse_track_map_name(Path(name).name).casefold()))
+                    current_map_names.update(filename_comparison_key(filename, case_sensitive=False)
+                                             for filename in (Path(name).name, time_lapse_track_map_name(Path(name).name)))
             if context is None and plan.overview_name:
-                current_map_names.add(Path(plan.overview_name).name.casefold())
+                current_map_names.add(filename_comparison_key(Path(plan.overview_name).name, case_sensitive=False))
             for name in remaining:
-                if name.casefold() not in required_names:
+                key = filename_comparison_key(name, case_sensitive=False)
+                if not reviewed_references and key not in required_names:
                     continue
-                if context is not None and (name.casefold() not in current_map_names
-                                            or name.casefold() in external_references):
+                if (not reviewed_references and context is not None
+                        and (key not in current_map_names or key in external_references)):
                     control_review_required = True
                     report(f"Control-file review required for older map reference: {name}")
                 else:
                     failures.append({"filename": name, "error":
                         "Map is still missing or geometrically outdated after preparation. "
                         "Playback was not restarted; inspect the processing details and retry map generation."})
+            if reviewed_references and not failures:
+                control_review_required = True
+                report("Replacement map dependencies are ready. Review the control-file references to continue playback.")
         return {
             "created_count": len(created_paths),
             "created_paths": [str(path) for path in created_paths],
             "failures": failures,
             "control_review_required": control_review_required,
             "route_context_repair": route_context_repair,
-            "validated_sources": (file_signature(gpx_path), file_signature(control_path)) if route_context_repair else None,
+            "map_reference_repair": bool(authored_text is not None and playback_text != authored_text
+                                         and control_review_required and not failures),
+            "original_control_text": authored_text if playback_text != authored_text and control_review_required
+            and not failures else None,
+            "validated_sources": (file_signature(gpx_path), file_signature(control_path))
+            if gpx_path is not None and control_review_required and not failures else None,
             "tracks_summary_path": (
                 str(tracks_summary_path) if tracks_summary_path is not None else None
             ),
@@ -13434,7 +13575,13 @@ class GPXTrackerController(NSObject):
         ):
             pending = list(self.pending_control_update_after_status or [])
             self.pending_control_update_after_status = None
-            self._start_control_file_update_analysis(imported_paths=pending)
+            waiting = getattr(self, "pending_slideshow_after_map_generation", None)
+            if waiting and waiting.get("map_reference_repair"):
+                started = self._start_control_file_update_analysis(paths=[], imported_paths=None)
+            else:
+                started = self._start_control_file_update_analysis(imported_paths=pending if pending else None)
+            if not started and waiting and waiting.get("awaiting_review"):
+                self.pending_slideshow_after_map_generation = None
             return
         self.pending_control_update_after_status = None
         self.pending_slideshow_after_map_generation = None
@@ -14141,6 +14288,7 @@ class GPXTrackerController(NSObject):
             return False
         return self.open_media_browser_window()
 
+    @objc.python_method
     def open_media_browser_window(self):
         rows, items = self.media_browser_table_rows()
         if not rows:
@@ -14316,7 +14464,11 @@ class GPXTrackerController(NSObject):
         actions=None,
         imported_paths=None,
         append=False,
+        rebase_review=False,
+        media_only_update=False,
     ):
+        if getattr(self, "control_update_locked_path", None) is not None:
+            return False
         if self.control_table_dirty and not self._save_control_table_before_external_update():
             return False
         project_dir = self._resolve_project_directory(allow_create=False, update_gpx_field=False)
@@ -14343,7 +14495,7 @@ class GPXTrackerController(NSObject):
                 and track_status.get("track_count") == track_status.get("track_total")
             )
         waiting = getattr(self, "pending_slideshow_after_map_generation", None)
-        if waiting and waiting.get("route_context_repair"):
+        if waiting and (waiting.get("route_context_repair") or waiting.get("map_reference_repair")):
             gpx = self._current_single_gpx_path()
             if (gpx is not None and control_path is not None
                     and waiting.get("validated_sources") == (file_signature(gpx), file_signature(control_path))):
@@ -14351,6 +14503,10 @@ class GPXTrackerController(NSObject):
                 # maps or a lagging status panel cannot block a row-only repair.
                 summary_current = True
         automatic = paths is None
+        previous_review = self.control_file_update_plan if append else None
+        # A media import is not a request to convert or repair the authored map structure.
+        update_track_maps = (not media_only_update and imported_paths is None
+                             and getattr(previous_review, "update_track_maps", True))
         self.media_update_analysis_append = bool(append)
         if not append:
             self.media_update_append_paths = []
@@ -14479,16 +14635,18 @@ class GPXTrackerController(NSObject):
                     media_memberships=membership_by_name,
                     media_inventory=inventory,
                     include_hidden_tracks=bool(self.parameters.get("slideshow.include_hidden_tracks", False)),
+                    update_track_maps=update_track_maps,
                 )
                 if append and self.control_file_update_plan is not None:
                     existing = self.control_file_update_plan
-                    if existing.media.control_signature != pending_plan.media.control_signature:
+                    if not rebase_review and existing.media.control_signature != pending_plan.media.control_signature:
                         raise RuntimeError("The control file changed; run Update Control File again.")
                     pending_plan.media.items = merge_media_update_review_items(
                         existing.media.items,
                         pending_plan.media.items,
                     )
-                    pending_plan.media.media_inventory = existing.media.media_inventory
+                    if not rebase_review:
+                        pending_plan.media.media_inventory = existing.media.media_inventory
                     pending_plan.media.warnings = list(
                         dict.fromkeys(existing.media.warnings + pending_plan.media.warnings)
                     )
@@ -14593,7 +14751,7 @@ class GPXTrackerController(NSObject):
             else:
                 added_text = item.first_seen_at or "Unknown"
             if item.control_update_pending:
-                action = "Metadata only; generate or update maps"
+                action = item.control_conflict or "Metadata only; placement pending review"
             elif item.control_conflict and item.included_count > 1:
                 action = "Conflict"
             elif item.included_count == 0 and item.add_to_control:
@@ -14793,9 +14951,15 @@ class GPXTrackerController(NSObject):
         if self.control_file_update_plan is None:
             return "Track Map references were not analyzed."
         plan = self.control_file_update_plan.track_maps
+        simplification = getattr(self.control_file_update_plan, "simplification", None)
+        if simplification:
+            return "\n".join(("Simplify older track rows without changing the order of your media.",
+                              "", *simplification.changes, "", *simplification.kept))
         if plan.warning:
-            return f"Track Maps: {plan.warning}"
-        if not plan.change_count:
+            lines = [f"Track Maps: {plan.warning}"]
+        elif not getattr(self.control_file_update_plan, "update_track_maps", True):
+            lines = ["Media changes only; existing Track Map references will be kept."]
+        elif not plan.change_count:
             lines = ["Track Map references are current."]
         else:
             lines = ["Track Map reference changes (applied together for consistency):"]
@@ -14812,6 +14976,10 @@ class GPXTrackerController(NSObject):
         media_plan = self.media_update_plan
         if media_plan is not None:
             lines.extend(f"Warning: {warning}" for warning in media_plan.warnings)
+        dates = getattr(self.control_file_update_plan, "redundant_date_rows", ())
+        if dates:
+            lines.append(f"{len(dates)} redundant date rows can be removed separately without preparing maps.")
+            lines.extend(f"Row {index + 1}: {line}" for index, line in dates)
         return "\n".join(lines)
 
     def _restore_review_after_map_failure(self):
@@ -14899,9 +15067,10 @@ class GPXTrackerController(NSObject):
             if self.control_file_update_plan is not None else 0
         )
         map_warning = bool(self.control_file_update_plan and self.control_file_update_plan.track_maps.warning)
-        if plan is None or (not plan.items and not map_count and not map_warning):
+        redundant_dates = getattr(self.control_file_update_plan, "redundant_date_rows", ())
+        if plan is None or (not plan.items and not map_count and not map_warning and not redundant_dates):
             show_alert("No control-file updates were produced.")
-            return
+            return False
         if self.media_update_preview_window is None:
             window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
                 NSMakeRect(100.0, 60.0, 1320.0, 680.0),
@@ -15018,6 +15187,14 @@ class GPXTrackerController(NSObject):
             prepare_button.setFrame_(NSMakeRect(282.0, 20.0, 220.0, FIELD_HEIGHT))
             content.addSubview_(prepare_button)
             self.media_update_preview_prepare_button = prepare_button
+            media_button = self._make_button("Review Media Only", "reviewMediaOnly:")
+            media_button.setFrame_(NSMakeRect(510.0, 20.0, 160.0, FIELD_HEIGHT))
+            content.addSubview_(media_button)
+            self.media_update_preview_media_only_button = media_button
+            date_button = self._make_button("Remove Redundant Date Rows…", "removeRedundantControlDates:")
+            date_button.setFrame_(NSMakeRect(680.0, 20.0, 230.0, FIELD_HEIGHT))
+            content.addSubview_(date_button)
+            self.media_update_preview_date_button = date_button
             content.addSubview_(apply_button)
             content.addSubview_(cancel_button)
             hint = self._make_label(
@@ -15035,8 +15212,24 @@ class GPXTrackerController(NSObject):
             self.media_update_preview_track_text = map_text
             self.media_update_preview_filter_popup = filter_popup
             self.media_update_preview_hint = hint
+            self.media_update_preview_map_scroll = map_scroll
+            self.media_update_preview_media_controls = (scroll, place_checkbox, filter_popup,
+                recommended_button, all_button, none_button, choose_button, view_button, hint)
         self._reload_media_update_preview()
+        if hasattr(self, "media_update_preview_map_scroll"):
+            simple = bool(getattr(self.control_file_update_plan, "simplification", None))
+            for view in self.media_update_preview_media_controls:
+                view.setHidden_(simple)
+            bounds = self.media_update_preview_window.contentView().bounds()
+            y = 55.0 if simple else bounds.size.height - 100.
+            self.media_update_preview_map_scroll.setAutoresizingMask_(
+                NSViewWidthSizable | (NSViewHeightSizable if simple else NSViewMinYMargin))
+            self.media_update_preview_map_scroll.setFrame_(NSMakeRect(
+                16., y, bounds.size.width - 32., bounds.size.height - y - 24.))
+        if self.media_update_preview_date_button is not None:
+            self.media_update_preview_date_button.setHidden_(not redundant_dates)
         self.media_update_preview_prepare_button.setHidden_(not map_warning)
+        self.media_update_preview_media_only_button.setHidden_(not map_warning or not plan.items)
         self.media_update_preview_place_checkbox.setState_(
             NSControlStateValueOn
             if (
@@ -15072,7 +15265,10 @@ class GPXTrackerController(NSObject):
                 )
                 self.media_update_preview_table.scrollRowToVisible_(selected_row)
         self.media_update_preview_window.makeKeyAndOrderFront_(None)
+        if getattr(self.control_file_update_plan, "simplification", None):
+            self.media_update_preview_window.orderFrontRegardless()
         NSApp().activateIgnoringOtherApps_(True)
+        return True
 
     def _restore_media_update_preview(self):
         """Return to the retained update review without rebuilding its state."""
@@ -15127,6 +15323,20 @@ class GPXTrackerController(NSObject):
         self.pending_slideshow_after_map_generation = None
 
     @objc.IBAction
+    def removeRedundantControlDates_(self, _sender):
+        plan = self.control_file_update_plan
+        dates = getattr(plan, "redundant_date_rows", ())
+        if not dates or self.geolocations_running:
+            return
+        if not confirm_alert("Remove redundant date rows?",
+                             f"Remove the {len(dates)} date rows listed in the preview. Media, maps and other "
+                             "review choices will not be applied by this action.",
+                             "Remove Date Rows", "Cancel"):
+            return
+        self.media_update_preview_window.orderOut_(None)
+        self._start_control_file_update_commit(update_places=False, cleanup_dates_only=True)
+
+    @objc.IBAction
     def applyMediaUpdatePlan_(self, _sender):
         if self.media_update_plan is None or self.control_file_update_plan is None:
             return
@@ -15157,31 +15367,84 @@ class GPXTrackerController(NSObject):
             )
         )
 
-    def _start_control_file_update_commit(self, *, update_places):
+    def _start_control_file_update_commit(self, *, update_places, cleanup_dates_only=False):
         """Commit the analyzed plan, with or without a preceding review window."""
         if self.media_update_plan is None or self.control_file_update_plan is None:
             return
+        if getattr(self, "control_update_locked_path", None) is not None:
+            return
+        if getattr(self, "geolocations_running", False):
+            self.set_status("Wait for the current Adventure Processing operation to finish.")
+            self._restore_media_update_preview()
+            return
+        path = self.media_update_plan.control_file
+        simplification = getattr(self.control_file_update_plan, "simplification", None)
+        if simplification and path != self.control_table_path:
+            self.media_update_plan = self.control_file_update_plan = None
+            return
+        if simplification and slideshow_process_is_running(getattr(self, "slideshow_process", None)):
+            self.set_status("Stop the slideshow before simplifying its control file.")
+            self._restore_media_update_preview()
+            return
+        if simplification and self._control_simplification_gpx_dirty():
+            show_alert("Track edits are not saved.", "Save the GPX before applying the control-file cleanup.")
+            self._restore_media_update_preview()
+            return
+        if path is not None:
+            path = path.resolve(strict=False)
+            if path == self.control_table_path and self.control_table_window is not None:
+                if not self.control_table_window.makeFirstResponder_(None):
+                    self._restore_media_update_preview()
+                    return
+                if self.control_table_dirty:
+                    if simplification:
+                        show_alert("Control file has unsaved edits.", "Save or revert them before reviewing simplification.")
+                        self._restore_media_update_preview()
+                        return
+                    self._save_editor_before_applying_update(path)
+                    return
+            signature = control_file_signature(path)
+            if (signature is None or signature[1:] != self.media_update_plan.control_signature):
+                if simplification:
+                    show_alert("The control file changed.", "Reopen the editor to review the current version.")
+                    self.media_update_plan = self.control_file_update_plan = None
+                    return
+                self._reanalyze_control_update()
+                return
+        self.control_update_locked_path = path
+        self.committed_control_rows = None
         self._prepare_geolocations_window("Apply Control File Updates")
         self.set_status("Applying control-file updates...")
+        self.set_progress(0, 1)
         cancel_event = threading.Event()
         self.geolocations_cancel_event = cancel_event
         self.geolocations_mode = "media_update_commit"
         self.geolocations_temp_paths = []
         update_places = bool(update_places)
         geolocation_options = self._geolocation_options()
-        media_map_options = self._media_map_options()
+        media_map_options = None if cleanup_dates_only or simplification else self._media_map_options()
+        # Detach editable choices and records, but share the read-only track summary.
+        original = self.control_file_update_plan
+        plan = replace(original, media=replace(original.media, items=[
+            replace(item, new_record=copy(item.new_record)) for item in original.media.items
+        ]))
 
         def progress_callback(current, total, filename):
             label = f"Updating {current}/{total}: {filename}" if filename else "Committing control-file update..."
-            self.performSelectorOnMainThread_withObject_waitUntilDone_("setStatusFromWorker:", label, True)
+            self.performSelectorOnMainThread_withObject_waitUntilDone_("setStatusFromWorker:", label, False)
             self.performSelectorOnMainThread_withObject_waitUntilDone_(
-                "setProgressFromWorker:", (float(current), float(max(total, 1))), True,
+                "setProgressFromWorker:", (float(current), float(max(total, 1))), False,
             )
+
+        def detail_callback(message):
+            self.performSelectorOnMainThread_withObject_waitUntilDone_("setStatusFromWorker:", message, False)
+            self.performSelectorOnMainThread_withObject_waitUntilDone_("appendGeoLocationsOutputLine:", message, False)
 
         def run_task():
             try:
+                date_options = {"cleanup_dates_only": True} if cleanup_dates_only else {}
                 self.control_file_update_result = commit_control_file_update_plan(
-                    self.control_file_update_plan,
+                    plan,
                     update_place_names=update_places,
                     place_distance_m=geolocation_options["distance"],
                     geocode_timeout_seconds=geolocation_options["geocode_timeout_seconds"],
@@ -15189,8 +15452,14 @@ class GPXTrackerController(NSObject):
                     geocode_pacing_max_seconds=geolocation_options["geocode_pacing_max_seconds"],
                     media_map_options=media_map_options,
                     progress_callback=progress_callback,
+                    detail_callback=detail_callback,
                     cancel_event=cancel_event,
+                    **date_options,
                 )
+            except ControlFileUpdateConflict:
+                self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "geoLocationsRunFinished:", "control_update_conflict", False)
+                return
             except GeoLocationsCancelled:
                 self.performSelectorOnMainThread_withObject_waitUntilDone_("geoLocationsRunFinished:", "cancelled", True)
                 return
@@ -15199,10 +15468,86 @@ class GPXTrackerController(NSObject):
                     "geoLocationsRunFinished:", f"error: {exc}", True,
                 )
                 return
-            self.performSelectorOnMainThread_withObject_waitUntilDone_("geoLocationsRunFinished:", "success", True)
+            if path is not None:
+                try:
+                    signature = control_file_signature(path)
+                    committed_text = path.read_bytes().decode("utf-8")
+                    rows = [parse_slideshow_control_line(line) for line in committed_text.splitlines() if line.strip()]
+                    if signature == control_file_signature(path) and (
+                            not simplification or committed_text == simplification.replacement_text):
+                        self.committed_control_rows = (path, signature, rows)
+                except (OSError, UnicodeError) as exc:
+                    detail_callback(f"Updates were saved, but the editor could not reload them: {exc}")
+            self.performSelectorOnMainThread_withObject_waitUntilDone_("geoLocationsRunFinished:", "success", False)
 
         self.geolocations_thread = threading.Thread(target=run_task, name="control-file-update-commit", daemon=True)
         self.geolocations_thread.start()
+
+    @objc.python_method
+    def _save_editor_before_applying_update(self, path):
+        if not self._confirm_save_for_control_update() or not self._validate_control_table_directive_rows():
+            self._restore_media_update_preview()
+            return
+        signature = self.control_table_file_signature
+        text = self._control_table_text()
+        included = tuple(str(row.get("name", "")) for row in self.control_table_rows
+                         if str(row.get("type", "")).upper() in {"IMG", "VID"})
+        project = self.current_project_dir
+        self.control_update_locked_path = path
+        self._prepare_geolocations_window("Save Control File Edits")
+        self.geolocations_temp_paths = []
+        self.set_progress(0, 1)
+        cancel = threading.Event()
+        self.geolocations_cancel_event = cancel
+        self.geolocations_mode = "media_update_save"
+
+        def save():
+            status = "success"
+            try:
+                inventory = load_control_media_inventory(path)
+                payload = build_control_media_inventory_payload(
+                    inventory, discover_project_media(project, MEDIA_EXTENSIONS), included, control_text=text)
+                if cancel.is_set():
+                    raise GeoLocationsCancelled("Saving was cancelled.")
+                if control_file_signature(path) != signature:
+                    raise ControlFileUpdateConflict("The saved control file has changed. Your editor changes are still open.")
+                write_text_atomic(path, text)
+                try:
+                    write_control_media_inventory(payload, control_media_inventory_path(path))
+                    control_table_recovery_path(path).unlink(missing_ok=True)
+                except OSError as exc:
+                    self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                        "appendGeoLocationsOutputLine:", f"Editor changes saved; inventory or recovery cleanup deferred: {exc}", False)
+            except GeoLocationsCancelled as exc:
+                status = f"Save cancelled: {exc}"
+            except Exception as exc:
+                status = f"Could not save editor changes: {exc}"
+            self.performSelectorOnMainThread_withObject_waitUntilDone_("geoLocationsRunFinished:", status, False)
+
+        self.geolocations_thread = threading.Thread(target=save, name="save-control-edits-before-update", daemon=True)
+        self.geolocations_thread.start()
+
+    @objc.python_method
+    def _reanalyze_control_update(self, *, media_only_update=False):
+        paths = [item.media_path for item in self.media_update_plan.items]
+        self.media_update_append_paths = [
+            item.media_path for index, item in enumerate(self.media_update_preview_visible_items)
+            if self.media_update_preview_table is not None
+            and self.media_update_preview_table.selectedRowIndexes().containsIndex_(index)
+        ]
+        if not self._start_control_file_update_analysis(
+            paths=paths, actions={path.name: "use_sidecar" for path in paths}, append=True,
+            rebase_review=True, media_only_update=media_only_update,
+        ):
+            self._restore_media_update_preview()
+
+    @objc.IBAction
+    def reviewMediaOnly_(self, _sender):
+        if self.media_update_plan is None or self.geolocations_running:
+            return
+        self.pending_slideshow_after_map_generation = None
+        self.media_update_preview_window.orderOut_(None)
+        self._reanalyze_control_update(media_only_update=True)
 
     @objc.IBAction
     def updateControlFile_(self, _sender):
@@ -15242,18 +15587,30 @@ class GPXTrackerController(NSObject):
         )
         indexes = []
         anchor_index = None
+        resolved_rows = {}
         for index, row in enumerate(self.control_table_rows):
             if str(row.get("type", "")).upper() not in {"IMG", "VID"}:
                 continue
             path = self.resolve_control_row_path(row)
             if path is None:
                 continue
-            resolved = path.resolve(strict=False)
+            resolved_rows[index] = path.resolve(strict=False)
+        from adventure_map_workspace import match_indexed_media_selection
+
+        wanted = targets | ({anchor} if anchor is not None else set())
+        matches = match_indexed_media_selection(wanted, resolved_rows.values())
+        targets = {matches[path] for path in targets}
+        anchor = matches.get(anchor)
+        for index, resolved in resolved_rows.items():
             if resolved in targets:
                 indexes.append(index)
             if anchor_index is None and anchor is not None and resolved == anchor:
                 anchor_index = index
         if indexes:
+            self.control_table_visible_tracks_only = False
+            visibility_popup = getattr(self, "control_track_visibility_popup", None)
+            if visibility_popup is not None:
+                visibility_popup.selectItemAtIndex_(0)
             self.control_table_filter_key = "all"
             self._sync_control_table_filter_popup()
             self._reload_control_table()
@@ -15927,6 +16284,7 @@ class GPXTrackerController(NSObject):
             missing_maps = missing_control_map_assets(
                 control_file_path.read_text(encoding="utf-8"),
                 trackimages_dir,
+                include_hidden_tracks=bool(getattr(self, "parameters", {}).get("slideshow.include_hidden_tracks", False)),
             )
         except OSError as exc:
             self._finish_slideshow_startup("Could not validate slide-show maps.")
@@ -16357,25 +16715,60 @@ class GPXTrackerController(NSObject):
 
     @objc.IBAction
     def exportPdfSummary_(self, _sender):
-        project_dir = self._resolve_project_directory(allow_create=False, update_gpx_field=False)
-        if project_dir is None:
+        self._show_adventure_export()
+
+    @objc.python_method
+    def photo_report_control_lines(self, control_path):
+        table_path = self.control_table_path
+        if table_path is None or Path(table_path).resolve() != control_path.resolve():
+            return None
+        responder = self.control_table_window.firstResponder() if self.control_table_window is not None else None
+        if isinstance(responder, NSTextView) and responder.isFieldEditor():
+            self.control_table_window.makeFirstResponder_(None)
+        if self.control_table_dirty:
+            return tuple(self._control_table_text().splitlines())
+        return None
+
+    @objc.python_method
+    def _show_adventure_export(self):
+        host = getattr(self, "adventure_map_host", None)
+        if host is not None:
+            host._show_adventure_export()
+            return
+        from cocoa_adventure_export import show_adventure_export
+        from photo_report import PhotoReportSource
+        project = self._resolve_project_directory(allow_create=False, update_gpx_field=False)
+        if project is None:
             show_alert("Please choose a project directory first.")
             return
+        name = self._current_project_name() or project.name
         gpx_path = self._current_single_gpx_path()
-        if gpx_path is None or not gpx_path.exists():
-            show_alert("Please select exactly one existing GPX file first.")
-            return
-        host = getattr(self, "adventure_map_host", None)
-        controller = getattr(host, "gpx_controller", None)
-        if controller is not None:
-            controller.open_pdf_summary_window()
-        else:
-            self._open_gpx_editor(
-                input_paths=[gpx_path], output_path=gpx_path,
-                open_pdf_summary=True,
-                project_name=self._current_project_name() or project_dir.name,
-            )
-        self.set_status("PDF Summary options are open.")
+        editor = self.gpx_editor_controller
+        if (editor is None or editor.editor_close_finalized) and gpx_path is not None and gpx_path.is_file():
+            editor = self._open_gpx_editor(input_paths=[gpx_path], output_path=gpx_path,
+                                           project_name=name, report_only=True)
+        if editor is not None and editor.editor_close_finalized:
+            editor = None
+        if editor is not None:
+            editor.adventure_export_host = self
+            editor.apply_project_parameters(self.parameters)
+        path = self._control_file_path()
+        tracks = tuple({"internal_id": track.nr, "track_name": track.name,
+                        "stage_number": track.stage_number, "hidden": track.hidden}
+                       for track in getattr(editor, "tracks", ()))
+        source = None
+        if path is not None and path.is_file():
+            source = PhotoReportSource(project, path, name, self.parameters.get("pdf.language", "en"),
+                self.parameters.get("pdf.document_dpi", 200), frozenset(IMAGE_EXTENSIONS),
+                self.photo_report_control_lines(path), tracks, self._tracks_summary_json_path(), gpx_path, True)
+        def weather():
+            if self.weather_consent == "unasked":
+                self._request_discovered_media_weather_choice(purpose="report checkpoints")
+
+        show_adventure_export(self, project, name, editor=editor, parameters=self.parameters,
+                              settings=self._show_parameter_editor_section, source=source,
+                              parse_row=parse_slideshow_control_line,
+                              weather=weather)
 
     def _watch_slideshow_process(self, process, state_file, command_file):
         last_signature = None
@@ -17157,6 +17550,7 @@ class GPXTrackerController(NSObject):
                         background_color=str(options["background_color"]),
                         title_color=str(options["title_color"]),
                         map_provider=str(options["map_provider"]),
+                        geoapify_style=str(options.get("geoapify_style", "osm-bright")),
                         map_credential_id=str(options["map_credential_id"]),
                         custom_map_url=str(options["custom_map_url"]),
                         custom_map_attribution=str(options["custom_map_attribution"]),
@@ -17941,6 +18335,8 @@ class GPXTrackerController(NSObject):
         source = self.parameters if values is None else values
         keys = tuple(map_affecting_parameter_keys())
         signature = parameter_subset(source, keys)
+        if source.get("maps.output_provider") != "geoapify":
+            signature.pop("maps.output_geoapify_style", None)
         if variant != "time-lapse":
             signature.pop("trackmaps.edge_margin_fraction", None)
         signature["trackmaps.rendered_layout"] = str(variant)
@@ -18038,6 +18434,7 @@ class GPXTrackerController(NSObject):
             "map_layout": "standard",
             "track_edge_margin_fraction": values["trackmaps.edge_margin_fraction"],
             "map_provider": values["maps.output_provider"],
+            "geoapify_style": values.get("maps.output_geoapify_style", "osm-bright"),
             "map_credential_id": values["maps.credential_id"],
             "custom_map_url": values["maps.custom_url"],
             "custom_map_attribution": values["maps.custom_attribution"],
@@ -18112,15 +18509,15 @@ class GPXTrackerController(NSObject):
                 provider_tile_url(provider, tile.x, tile.y, tile.z)
                 for tile in mercantile.tiles(west, south, east, north, zoom)
             }
-            cached = cached_contextily_tile_urls(DEFAULT_TILE_CACHE_DIR)
-            cached_count = sum(url in cached for url in urls)
+            cache = cache_for(DEFAULT_TILE_CACHE_DIR)
+            cached_count = sum(cache.is_fresh(url) for url in urls)
             return (
                 f"Estimated tiles at zoom {zoom}: {len(urls)} required, "
                 f"{cached_count} cached, {len(urls) - cached_count} downloads. "
                 "Both map variants reuse this cache."
             )
-        except Exception as exc:
-            return f"Tile estimate unavailable ({exc}); cached tiles will still be reused."
+        except Exception:
+            return "Tile estimate unavailable; cached tiles will still be reused."
 
     def _confirm_public_osm_manual_plan(self, context, selected_numbers):
         if self.parameters.get("maps.output_provider", "osm") != "osm":
@@ -18194,6 +18591,7 @@ class GPXTrackerController(NSObject):
         )
         provider_keys = (
             "map_provider",
+            "geoapify_style",
             "map_credential_id",
             "custom_map_url",
             "custom_map_attribution",
@@ -18772,10 +19170,11 @@ class GPXTrackerController(NSObject):
         project_name=None,
         confirm_generated_activation=False,
         open_media_points=False,
+        report_only=False,
     ):
         from GPXEditor import show_gpx_editor_from_cli_args
 
-        if not open_pdf_summary and self.current_project_file is not None:
+        if not (open_pdf_summary or report_only) and self.current_project_file is not None:
             gpx_name = self._gpx_field_basename()
             if not self._confirm_shared_asset_change("gpx_file", gpx_name, "GPX file"):
                 return
@@ -18805,7 +19204,7 @@ class GPXTrackerController(NSObject):
                 existing_controller.project_field.setStringValue_(str(project_name))
             if open_pdf_summary:
                 existing_controller.open_pdf_summary_window()
-            else:
+            elif not report_only:
                 host.openTrackEditor_(None)
             if open_media_points:
                 existing_controller.addTracksFromPhotos_(None)
@@ -18815,7 +19214,7 @@ class GPXTrackerController(NSObject):
         existing_window = getattr(existing_controller, "window", None) if existing_controller is not None else None
         if existing_window is not None and not existing_controller.editor_close_finalized:
             existing_controller.apply_project_parameters(self.parameters)
-            if not open_pdf_summary:
+            if not (open_pdf_summary or report_only):
                 existing_controller.pdf_only_loading = False
                 existing_window.makeKeyAndOrderFront_(None)
                 existing_window.orderFrontRegardless()
@@ -19015,6 +19414,7 @@ class GPXTrackerController(NSObject):
 
         def handle_initial_editor_load_complete():
             self._resume_project_status_after_editor_startup()
+            self.refresh_control_track_visibility()
             if open_media_points and self.gpx_editor_controller is not None:
                 self.gpx_editor_controller.addTracksFromPhotos_(None)
 
@@ -19026,7 +19426,7 @@ class GPXTrackerController(NSObject):
                 on_settings_change=self._apply_embedded_editor_parameters,
                 on_initial_load_complete=handle_initial_editor_load_complete,
                 settings=self.parameters,
-                show_window=not open_pdf_summary,
+                show_window=not (open_pdf_summary or report_only),
                 open_pdf_summary=open_pdf_summary,
                 media_context={
                     "project_directory": str(self.current_project_dir or ""),
@@ -19040,6 +19440,10 @@ class GPXTrackerController(NSObject):
                     "forget_untimed_prompt_suppressions": self.forget_untimed_prompt_suppressions,
                 },
             )
+            if self.gpx_editor_controller is not None:
+                self.gpx_editor_controller.media_viewer_host = self
+                self.gpx_editor_controller.on_track_presentation_change = self.refresh_control_track_visibility
+                self.refresh_control_track_visibility()
             if (
                 open_media_points
                 and self.gpx_editor_controller is not None
@@ -19356,6 +19760,8 @@ class GPXTrackerController(NSObject):
         self.lifecycle_status_threads = []
 
     def shutdown(self):
+        from cocoa_adventure_export import reset_adventure_export
+        reset_adventure_export(self)
         network_availability.remove_listener(self._network_state_changed)
         self._stop_project_media_watcher()
         self.cancel_adventure_autosave()
@@ -19416,17 +19822,7 @@ class GPXTrackerController(NSObject):
             self.media_update_preview_filter_popup = None
             self.media_update_preview_hint = None
             self.media_update_preview_visible_items = []
-        if self.media_viewer_window is not None:
-            try:
-                self.stop_media_viewer_video()
-                self.media_viewer_window.setDelegate_(None)
-                self.media_viewer_window.orderOut_(None)
-                self.media_viewer_window.close()
-            except Exception:
-                pass
-            self.media_viewer_window = None
-            self.media_viewer_view = None
-            self.media_viewer_delegate = None
+        self.media_viewer = None
         if self.control_table_window is not None:
             try:
                 if self.control_table_search_field is not None:
@@ -19532,12 +19928,13 @@ def build_full_gui_menu(controller, window_menu_coordinator=None):
 
     adventure_menu = add_menu(main_menu, "Adventure")
     adventure_menu.addItem_(menu_item("Adventure Properties…", "showAdventureProperties:", controller))
-    adventure_menu.addItem_(menu_item("PDF Summary…", "exportPdfSummary:", controller))
+    adventure_menu.addItem_(menu_item("Diary Export…", "exportPdfSummary:", controller))
 
     track_menu = add_menu(main_menu, "Track")
     track_menu.addItem_(menu_item("Choose GPX Files…", "selectGPXFile:", controller))
     track_menu.addItem_(menu_item("Add and Edit Tracks", "addAndEditTracks:", controller))
     track_menu.addItem_(menu_item("Create Tracks from Media", "createTracksFromPhotos:", controller))
+    track_menu.addItem_(menu_item("Assign to Stage…", "assignToStage:", controller))
     track_menu.addItem_(menu_item("Save Selected Tracks As…", "saveSelectedTracksMenu:", controller))
 
     media_menu = add_menu(main_menu, "Media")

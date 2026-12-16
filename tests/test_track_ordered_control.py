@@ -53,15 +53,17 @@ class TrackOrderedControlTests(unittest.TestCase):
         self.assertLess(text.index("middle.jpg"), text.index("late.jpg"))
         self.assertEqual(len(show.parse_stage_descriptors(text.splitlines())), 3)
 
-    def test_before_between_after_are_explicit_and_distant_photo_stays_attached(self):
+    def test_plain_members_keep_before_between_after_and_distant_photo_ownership(self):
         records = [photo("before.jpg", "2024-07-15T07:00:00+02:00", -30, 120),
                    photo("between.jpg", "2024-07-15T12:00:00+02:00"),
                    photo("after.jpg", "2024-07-15T16:00:00+02:00")]
         plan = geo.build_project_map_plan(records, Path("Trip.lst"), self.summary, True, None)
         text = geo.project_control_plan_text(plan)
-        self.assertIn(track_context_line(7, "before"), text)
-        self.assertIn(track_context_line(9, "between"), text)
-        self.assertIn(track_context_line(9, "after"), text)
+        self.assertEqual([line for line in text.splitlines() if line.startswith("#Track:")],
+                         [track_context_line(identity) for identity in (7, 12, 8, 9)])
+        self.assertLess(text.index(track_context_line(7)), text.index("before.jpg"))
+        self.assertLess(text.index(track_context_line(9)), text.index("between.jpg"))
+        self.assertLess(text.index("between.jpg"), text.index("after.jpg"))
         self.assertEqual(text.count("before.jpg"), 1)
         self.assertEqual(len(plan.stage_map_specs[0]["extent_media"]), 3)
         self.assertEqual(plan.stage_map_specs[0]["statistics"]["track_length_km"], 30.)
@@ -229,5 +231,6 @@ class TrackOrderedControlTests(unittest.TestCase):
         geo.insert_classified_media_entry(entries, record, self.summary, True)
         after = [entry["line"] for entry in entries]
         self.assertEqual([line for line in after if line in before], before)
-        self.assertIn(track_context_line(7, "before"), after)
-        self.assertLess(after.index(geo.sorted_media_output_line(record)), after.index(track_context_line(7)))
+        self.assertEqual(after.count(track_context_line(7)), 1)
+        self.assertNotIn(track_context_line(7, "before"), after)
+        self.assertLess(after.index(track_context_line(7)), after.index(geo.sorted_media_output_line(record, seconds=True)))

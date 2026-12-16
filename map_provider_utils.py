@@ -6,7 +6,6 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-import json
 import os
 import random
 import subprocess
@@ -41,6 +40,10 @@ class TileProviderAccessError(RuntimeError):
 
 class TileCacheMissError(TileProviderAccessError):
     """A cache-only rendering job required a tile that was not cached."""
+
+
+class TileTransferPaused(RuntimeError):
+    """A temporary tile transfer problem that a report can retry in place."""
 
 
 class TileRequestCancelled(RuntimeError):
@@ -158,11 +161,12 @@ def store_provider_credential(provider: str, api_key: str, credential_id: str = 
         raise OSError(f"Could not store the {provider_display_name(normalized)} key.") from exc
 
 
-def provider_attribution(provider: str, custom_attribution: str = "") -> str:
+def provider_attribution(provider: str, custom_attribution: str = "", geoapify_style: str = "osm-bright") -> str:
     normalized = str(provider or "osm").strip().lower()
     return {
         "osm": "© OpenStreetMap contributors",
-        "geoapify": "© OpenStreetMap contributors | Powered by Geoapify",
+        "geoapify": ("© OpenStreetMap contributors | Powered by Geoapify"
+                     + (" | © OpenMapTiles" if geoapify_style != "osm-carto" else "")),
         "thunderforest": "Maps © Thunderforest | Data © OpenStreetMap contributors",
         "stadia": "© Stadia Maps | © OpenMapTiles | © OpenStreetMap contributors",
         "esri": "Tiles © Esri",
@@ -204,7 +208,7 @@ def contextily_provider(
         return TileProvider(
             name=provider_display_name(provider, geoapify_style),
             url=urls[provider],
-            attribution=provider_attribution(provider),
+            attribution=provider_attribution(provider, geoapify_style=geoapify_style),
             max_zoom=int(maximum_zoom),
         )
     if provider == "custom":
@@ -249,40 +253,6 @@ def configure_contextily_cache(contextily_module, cache_dir: Path | str = DEFAUL
     return path
 
 
-def cached_contextily_tile_urls(cache_dir: Path | str = DEFAULT_TILE_CACHE_DIR) -> set[str]:
-    """Return concrete tile URLs already present in Contextily's shared cache."""
-    root = Path(cache_dir).expanduser() / "contextily" / "tile" / "_fetch_tile"
-    urls: set[str] = set()
-    if not root.is_dir():
-        return urls
-    for metadata_path in root.glob("*/metadata.json"):
-        try:
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
-            continue
-        value = (metadata.get("input_args") or {}).get("tile_url")
-        if value:
-            urls.add(str(value).strip("'\""))
-    return urls
-
-
-def prune_contextily_cache(cache_dir: Path | str, provider: str, retention_hours: float) -> int:
-    """Prune a persistent cache while enforcing OSM's seven-day minimum."""
-    root = Path(cache_dir).expanduser()
-    cutoff = time.time() - effective_cache_retention_hours(provider, retention_hours) * 3600.0
-    removed = 0
-    if not root.exists():
-        return removed
-    for path in root.rglob("*"):
-        try:
-            if path.is_file() and path.stat().st_mtime < cutoff:
-                path.unlink()
-                removed += 1
-        except OSError:
-            continue
-    return removed
-
-
 def provider_tile_url(tile_provider, x: int, y: int, z: int) -> str:
     """Build one concrete tile URL from an xyzservices-style provider."""
     builder = getattr(tile_provider, "build_url", None)
@@ -307,8 +277,10 @@ def contextily_request_timeout(
     minimum_read_timeout: float = 0.0,
     cancel_event=None,
     progress=None,
+    tile_event=None,
     provider_name: str | None = None,
     wait_for_network: bool = True,
+    pause_on_transfer_failure: bool = False,
 ):
     """Apply provider policy and optional per-tile, cancellation-aware retries.
 
@@ -342,6 +314,7 @@ def contextily_request_timeout(
         active_interval = configuration["interval"]
         active_cancel = configuration["cancel_event"]
         active_progress = configuration["progress"]
+        event = configuration["tile_event"]
         label = configuration["provider_name"]
         attempts = configuration["max_attempts"]
         _check_tile_cancelled(active_cancel)
@@ -353,6 +326,9 @@ def contextily_request_timeout(
         headers = dict(kwargs.get("headers") or {})
         headers["user-agent"] = MYCAMINO_USER_AGENT
         kwargs["headers"] = headers
+        action = "revalidating" if any(
+            name.lower() in {"if-none-match", "if-modified-since"} for name in headers
+        ) else "downloading"
         url = str(args[0] if args else kwargs.get("url", ""))
         host = url.split("/", 3)[2].lower() if "://" in url else active_provider
         import requests
@@ -369,6 +345,8 @@ def contextily_request_timeout(
                 if not available:
                     raise ConnectionError(f"{label}: network access is unavailable.")
             elif network_availability.offline:
+                if configuration["pause_on_transfer_failure"]:
+                    raise TileTransferPaused(f"{label}: downloads are suspended while offline.")
                 raise ConnectionError(f"{label}: downloads are suspended while offline. Cached tiles were retained; retry when online.")
             if active_interval > 0.0:
                 with _REQUEST_CLOCK_LOCK:
@@ -381,7 +359,7 @@ def contextily_request_timeout(
                 limits = kwargs["timeout"]
                 connect, read = limits if isinstance(limits, tuple) else (limits, limits)
                 active_progress(
-                    f"{label}: downloading tile (attempt {attempt}/{max(attempts, attempt)}); "
+                    f"{label}: {action} tile (attempt {attempt}/{max(attempts, attempt)}); "
                     f"connection timeout {connect:g} s, data timeout {read:g} s.")
             _check_tile_cancelled(active_cancel)
             response = None
@@ -403,6 +381,8 @@ def contextily_request_timeout(
                 else:
                     message = f"{label}: connection failed after {attempt} attempt(s). Check the network or try again later."
                     error = ConnectionError
+                if configuration["pause_on_transfer_failure"] and (network_availability.offline or attempt >= attempts):
+                    raise TileTransferPaused(message) from None
                 if attempt >= attempts:
                     raise error(message) from None
                 reason = f"{phase.lower()} timeout" if isinstance(exc, requests.Timeout) else "connection failure"
@@ -430,6 +410,8 @@ def contextily_request_timeout(
                     if attempts == 1:
                         return response  # Preserve non-PDF Contextily HTTP retries.
                     if attempt >= attempts:
+                        if configuration["pause_on_transfer_failure"]:
+                            raise TileTransferPaused(f"{label}: temporary server error (HTTP {status}).")
                         raise TileProviderAccessError(f"{label}: temporary server error (HTTP {status}) after {attempt} attempt(s). Try again later; cached tiles were retained.")
                     reason = f"temporary server error (HTTP {status})"
                 elif status >= 400 and status != 404:
@@ -438,7 +420,7 @@ def contextily_request_timeout(
                     content_type = str(getattr(response, "headers", {}).get("Content-Type", "")).lower()
                     if status < 400 and "text/html" in content_type:
                         raise TileProviderAccessError(f"{label} returned an HTML page instead of a map tile.")
-                    if status < 400 and callable(active_progress):
+                    if status < 400 and callable(active_progress) and event is None:
                         active_progress(f"{label}: tile received; continuing map preparation.")
                     return response
             close = getattr(response, "close", None)
@@ -447,6 +429,8 @@ def contextily_request_timeout(
             delay = retry_after if retry_after is not None else 2 ** (attempt - 1) + random.uniform(0.0, 0.25)
             if callable(active_progress):
                 active_progress(f"{label}: {reason}; waiting {delay:.1f} s before retrying tile (attempt {attempt + 1}/{max(attempts, attempt + 1)}).")
+            if event is not None:
+                event("retry")
             _wait_for_tile_request(delay, active_cancel)
 
     previous_configuration = getattr(_REQUEST_CONTEXT, "configuration", None)
@@ -467,8 +451,10 @@ def contextily_request_timeout(
         "max_attempts": max(1, min(3, int(max_attempts))),
         "cancel_event": cancel_event,
         "progress": progress,
+        "tile_event": tile_event,
         "provider_name": provider_name or provider_display_name(normalized_provider),
         "wait_for_network": bool(wait_for_network),
+        "pause_on_transfer_failure": bool(pause_on_transfer_failure),
     }
     try:
         yield

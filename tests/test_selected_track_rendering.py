@@ -2,6 +2,7 @@
 
 import unittest
 import xml.etree.ElementTree as ET
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -57,6 +58,26 @@ class SelectedTrackRenderingTests(unittest.TestCase):
             [(tracks[0], coarse), (tracks[1], full)],
         )
 
+    def test_first_highlight_of_an_unprocessed_track_uses_cached_geometry(self):
+        track = SimpleNamespace(processed=None, display_geometry={"levels": object()})
+        controller = SimpleNamespace(display_track_geometry=Mock(return_value="preview"),
+                                     display_processed_track=Mock())
+        self.assertEqual(GPXEditorController.geometry_for_track_feedback(controller, track), "preview")
+        controller.display_track_geometry.assert_called_once_with(track, 320)
+        controller.display_processed_track.assert_not_called()
+
+    def test_selection_detail_does_not_install_work_for_an_edited_track(self):
+        track = SimpleNamespace(element=ET.Element("trk"), timing_diagnostic_generation=2, display_geometry=None,
+                                processed=None, processed_fingerprint="current")
+        future = Future()
+        future.set_result(("old", object(), frozenset({"old"})))
+        controller = SimpleNamespace(selected_tracks=lambda: [track], selection_detail_job=(future, track, track.element, 1, ()),
+                                     processing_parameter_signature=lambda: (), redraw_open_plot_views=Mock())
+        GPXEditorController._update_selection_detail(controller)
+        self.assertIsNone(track.processed)
+        self.assertEqual(track.processed_fingerprint, "current")
+        controller.redraw_open_plot_views.assert_not_called()
+
     def test_selected_line_drawn_once_last_with_identical_prepared_geometry(self):
         for mode in ("track", "overview"):
             with self.subTest(mode=mode):
@@ -80,6 +101,19 @@ class SelectedTrackRenderingTests(unittest.TestCase):
         tracks[0].hidden = True
         PlotView.draw_selected_tracks_overlay(view, Mock())
         view.draw_track.assert_not_called()
+
+    def test_inspector_can_preview_a_hidden_track_without_showing_hidden_neighbors(self):
+        view, tracks, full, _ = self.make_view(mode="track")
+        for track in tracks:
+            track.hidden = True
+        self.assertEqual(PlotView.display_tracks(view), [])
+        view.inspector = SimpleNamespace(track=tracks[0])
+        self.assertEqual(PlotView.display_tracks(view), tracks[:1])
+        with patch("GPXEditor.NSColor"):
+            PlotView.draw_track_layers(view, [(tracks[0], full)], Mock())
+        self.assertEqual(view.draw_track.call_count, 2)
+        self.assertTrue(view.draw_track.call_args.args[-1])
+        self.assertTrue(tracks[0].hidden)
 
     def test_separate_segments_are_never_joined(self):
         view, tracks, full, _ = self.make_view()

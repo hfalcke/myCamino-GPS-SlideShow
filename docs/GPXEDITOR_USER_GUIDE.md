@@ -48,6 +48,29 @@ linked media. Press `p` to switch between selected-photo and all-photo
 thumbnails; double-click a linked point or use **View Media** to open it. Press
 `s` to save a map or elevation profile as PNG.
 
+The Map, Track Editor, and Control File reuse the same media viewer window in
+an Adventure. Left/Up and Right/Down browse the current source's list. The
+filename updates immediately; the photo and saved date, time, and place may
+appear separately while loading. Right-click for commands and shortcuts.
+Press `i` for details, `h` for help, or `f` to select the current file in Finder.
+Videos have inline playback where supported, or can be opened in
+the default application.
+
+## Grouping Tracks Into Stages
+
+Select the tracks and choose **Assign to Stage…** beside the selection controls,
+from the **Track** menu, or from the track-table context menu. Enter one Stage
+number and preview the labels before applying. Two tracks in Stage 7 become
+**7a** and **7b** automatically. They remain separate tracks. The same date or
+adjacent table rows do not group tracks. To assign consecutive numbers instead
+of a shared number, use **Renumber…**.
+
+You can also edit a Stage Number cell directly. Suffixes follow Sort Order and
+include hidden members, so sorting the table won't change them. The preview
+shows any unselected tracks whose labels would change. Hover over any column
+header for a quick explanation, or read the column descriptions in Track
+Editor Help.
+
 ## Planning and Editing Points
 
 - `Cmd-I` inserts a point after the selected waypoint rows, or opens coordinate
@@ -131,7 +154,7 @@ The gear button opens **GPX Editor Settings** with four sections:
   running-speed window and stationary threshold, recovery interval, and
   interactive map behavior. The table shows both overall and moving average
   speed; the point inspector shows the local running mean.
-- PDF Export: resolution, zoom, tile limits, track information, timed checkpoints,
+- Diary Export: resolution, zoom, tile limits, track information, timed checkpoints,
   and break detection. Links lead to the shared provider and formatting settings.
 - Map Service: separate interactive, slideshow-map, and PDF provider choices,
   Geoapify PDF style, and Keychain credential account name.
@@ -198,8 +221,10 @@ Columns include:
 Important behavior:
 
 - Name and Date & Time are editable.
-- Show controls whether a track is included in statistics, overview plots, and
-  PDF output.
+- Click a track's **Type** cell to choose its activity or transport from the
+  dropdown. Use **Set Track Type** from the context menu to change several tracks.
+- Show controls ordinary map, report, and slideshow visibility. Count controls
+  whether a shown track contributes to journey statistics.
 - Numeric values, plots, Track Maps, PDFs, and Time-Lapse timing all use the
   same segment-aware processed geometry. Raw GPX points remain unchanged.
 - Horizontal coordinates are smoothed over 10 m by default, and retained
@@ -211,7 +236,13 @@ Important behavior:
 - Ascent and descent use the processed elevation profile so normal altitude
   jitter is not counted as repeated climbing.
 - Distance is measured from the current anchor point.
-- The final row summarizes visible tracks.
+- The final row summarizes tracks with both **Show** and **Count** checked.
+- Turn off **Count** to keep a track visible in its type color with a dashed
+  route, without adding it to totals. Turn off **Show** to hide the track from
+  normal maps and reports. The editor keeps its row, struck through. A hidden
+  track never counts, even when revealed for editing.
+- Tracks with the old **Show** unchecked load as shown but not counted. Save
+  normally to persist the separate flags.
 - Click a column header to sort.
 - If multiple rows are selected, sorting reorders only the selected rows.
 - Drag selected rows to reorder tracks manually.
@@ -242,7 +273,7 @@ date-sorted tracks.
 
 Use normal table selection with mouse clicks, Shift-click, or drag.
 
-The selection field accepts track numbers and ranges:
+The selection field accepts Sort Order numbers and ranges:
 
 ```text
 1,3-5,8
@@ -255,6 +286,10 @@ Buttons:
 
 Selected tracks affect Join Tracks, Plot Track(s), Plot Overview highlighting,
 and some exports.
+
+Plotting a hidden track from its waypoint inspector shows it in the focused map
+without changing its Show setting. Readjust Time marks recalculated waypoint
+timestamps as Manual; unchanged reference timestamps retain their source.
 
 ## Saving
 
@@ -465,30 +500,59 @@ PNG:
 - Saves the current plot.
 - If a multi-track plot is active, the editor can save multiple track PNGs.
 
-PDF Summary:
+Export:
 
-- Creates a printable track report with optional overview maps, individual track
-  maps, and elevation profiles. Open it with **PDF Summary** or **File > PDF
-  Summary** in standalone GPX Editor, or **Adventure > PDF Summary** in myCamino.
-- **Tracks: Visible / All / Selected** controls the entire report. Choose
+- Creates a track report with optional overview maps, individual track maps,
+  and elevation profiles. Open **Export** or **File > Diary Export…** in standalone
+  GPX Editor, or **Adventure > Diary Export…** in myCamino. Under **Output format**,
+  choose **PDF (.pdf)** for a fixed layout or **Word (.docx)** to edit the
+  report's headings and tables. Maps and elevation profiles are separate
+  images in Word; their internal labels and routes cannot be edited there.
+- **All Shown / Selected Tracks / Stage Numbers** controls the entire report. Choose
   **Select Tracks** to open the track table when you want a custom selection.
-- Hidden tracks appear in gray text and orange on the overview, and never
-  contribute to totals, averages, or cumulative distance.
-- All columns except Row, NPoints, and Show are initially enabled. Separate
-  Total and Average rows summarize visible tracks; speed columns show averages.
+- Hidden tracks and their linked photos are omitted in every scope. Shown
+  non-counting tracks keep their pages and photos but appear as gray rows and
+  dashed routes. The optional **Count** column shows their setting.
+- Date and time are separate columns on the same row. The No. and Length
+  columns fit their actual values, leaving more room for names. Separate Total
+  and Average rows summarize shown, counted tracks; speed columns show averages.
+- In Word, the summary, overview map, and individual track headings use
+  Heading 1 so they are included when you insert a table of contents.
+- Adventure Export remembers the report options and output destination for
+  that Adventure. Tick a section to see its options. **Reset Export Options**
+  uses the Adventure's current defaults without modifying any previous report.
+- Photos follow their authored order within each track. For older control
+  files with several maps before the photos, the export uses existing
+  timestamps and GPS to identify the track. Enable **Include photos without
+  an assigned stage** to append unresolved photos by date.
 - **Remove name prefix** shortens names in the report only; GPX names stay intact.
-- Export runs in the background and can be cancelled. The completed PDF opens
-  in the default viewer; **Open PDF** and **Show in Finder** remain available.
-- Closing PDF Summary leaves the main map and editor open. Compatible saved
+- Export runs in the background and can be cancelled. The completed report opens
+  in the default application; **Open Report** and **Show in Finder** remain available.
+- Closing Export leaves the main map and editor open. Compatible saved
   backgrounds and cached tiles are reused without lowering print resolution.
-  If a required map fails, the previous PDF is kept rather than replaced with
+  If a required map fails, the previous report is kept rather than replaced with
   a report containing missing-map error pages.
+- The progress bar shows table, map, and save progress for PDF and Word.
+  The current map reports tiles reused, downloaded, revalidated, or unavailable,
+  and counts retries separately. The bar is full only after the file is saved.
 - Overview detail adapts to the exported tracks' extent, not the size of the
   entire Adventure. Small selections can use the PDF Track zoom; large areas
   automatically lower the zoom to respect Maximum PDF map tiles. A higher
   Overview zoom can request extra detail, still within that tile limit.
+- The overview map heading shows the number of visible tracks in the report.
+  Totals and means are aligned in two rows, with average and moving speed
+  together in the last column. The map uses the remaining printable space;
+  an absent or disabled elevation profile leaves more room for the map.
+- **Settings > Diary Export > Elevation Profile** controls the vertical scale in
+  both PDF and Word. The default starts at the lowest elevation and uses a
+  vertical span of at least **500 m**. Choose **Zero** for a sea-level reference,
+  or **Maximum** to fit the highest plotted elevation without a minimum span.
+  Below-sea-level elevations stay visible. Checkpoint times sit just above
+  their markers, moving upward to avoid collisions. The frame adds space at
+  the top only if a label needs it, without changing the elevation range.
+  When the 250 m scale bar fits, it appears to the right of the frame.
 - **Settings > Map Service > PDF provider** can override the slideshow-map
-  provider for PDFs only. For Geoapify, choose **OSM Bright** or **OSM Carto**.
+  provider for both report formats. For Geoapify, choose **OSM Bright** or **OSM Carto**.
   Interactive maps and generated slideshow maps keep their own provider settings.
   Both Geoapify styles use the existing Keychain credential; changing style needs
   different cached tiles on the first export.
@@ -496,16 +560,30 @@ PDF Summary:
   has its own Keychain secret; PDFs and slideshow maps using that provider and
   account can reuse it. OSM needs no credential. The separate setup buttons
   change only the selected interactive, slideshow, or PDF provider.
-- Individual track pages include a compact four-column, two-row statistics panel,
-  with the recording date below the title, and an attached checkpoint table.
+- **Settings > Map Service > Tile Cache** shows local disk use. The default
+  size limit is **5 GiB**, and automatic deletion by age is off. Enter **0** to
+  disable either limit; otherwise the cache evicts least-recently-used eligible
+  tiles when it needs space. These preferences belong to the computer, not the
+  Adventure. **Clear Tile Cache** asks for confirmation and waits for active map
+  work to finish. It does not remove generated maps, reports, or metadata.
+  Provider freshness still applies independently: for example, public
+  OpenStreetMap tiles may need revalidation even if they are kept on disk.
+- **Report language** selects English or German for either format. Set the default
+  under **Settings > Diary Export**. An Adventure can remember a different report
+  language in Export without changing that default; names,
+  map tile labels, and provider credits are not translated.
+- PDF and Word give each track its own page, even when several tracks share a
+  stage. The heading uses a short recording date. The assigned type is shown
+  as a small symbol beside the statistics, which also summarize the visible
+  tracks on the overview map. Long places use at most two lines.
   Start/end and roughly hourly markers share clock labels between the map,
   elevation profile's upper interior, and table, without checkpoint numbering.
   The table shows cumulative
   track distance, elevation, and average/moving speeds **since the previous
   checkpoint**; the first checkpoint has no interval speed.
 - Defaults are 10 markers including endpoints, 60-minute spacing, a 100 m
-  stationary radius, and breaks longer than 30 minutes. Adjust them under
-  **PDF Export**. Breaks have amber double-circle markers, arrival/departure
+  stationary radius, and breaks longer than 20 minutes. Adjust them under
+  **Diary Export**. Breaks have amber double-circle markers, arrival/departure
   time ranges; the longest breaks take priority and occupy no more than
   half the markers. Untimed tracks have endpoints but no invented clock times.
 - Short locality names and compact weather values with the slideshow's condition
@@ -517,20 +595,22 @@ PDF Summary:
   record, the checkpoint's coordinates are printed rather than an invented name.
   PDF checkpoints reuse stored places and weather within **1 km**. Weather must
   also be within **30 minutes**; this does not loosen media-sidecar freshness.
-  **PDF Export > Retrieve missing checkpoint information** fills gaps before
+  An Open-Meteo link appears at the weather column; full source and licence
+  credits appear once at the end of the report.
+  **Diary Export > Retrieve missing checkpoint information** fills gaps before
   rendering, following the Locations and Weather settings and weather consent.
   An undecided Adventure asks about weather on its first such PDF export.
   Results are saved only in **`<PDF name>-checkpoints.json`**, beside the report,
   for reuse on later exports. GPX and media sidecars remain unchanged. Keep this
   companion file to avoid repeating lookups. Disable retrieval for cache-only
-  export, or disable either kind of enrichment in PDF Export.
+  export, or disable either kind of enrichment in Diary Export.
   Offline and unavailable values remain unresolved rather than invented; completed
   lookups survive cancellation and can be continued by exporting again.
-  Long checkpoint tables continue on
-  additional pages instead of crowding the map. Map markers show time of day;
-  day offsets identify midnight crossings without repeating the date.
+  A dense table keeps the endpoints and favors the longest breaks before evenly
+  spaced checkpoints. It lists how many were omitted, and the map and profile
+  show the same retained checkpoints. Day offsets mark midnight crossings.
 - On Adventure Map, **Show Hidden Tracks / Hide Hidden Tracks** in the context
-  menu displays hidden tracks in orange without changing their saved visibility
+  menu displays hidden tracks in dashed light gray without changing their saved visibility
   or totals. Fit Entire Adventure includes their extents while they are displayed.
 - **Map Generation > Overview labels** controls generated and PDF overviews.
   Automatic is the default for an unset choice: labels appear only when their

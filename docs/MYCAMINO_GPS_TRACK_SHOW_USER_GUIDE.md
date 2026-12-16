@@ -452,8 +452,8 @@ third line in the same subtitle size.
 **Slide Show > Header > Remove track name prefix** removes exact leading text
 from GPX track names in the shared stage headers. Matching is case-sensitive;
 include a trailing space if it is part of the prefix. Endpoint place names are
-not changed. **PDF Export > Remove track name prefix** is independent and sets
-the default for the PDF Summary window's per-report prefix field, including PDF
+not changed. **Diary Export > Remove track name prefix** is independent and sets
+the default for the Export window's per-report prefix field, including report
 titles and map labels. These controls do not rename tracks or map files and do
 not regenerate maps. Existing Adventures inherit their former Map Generation
 prefix in both settings; that control is no longer shown under Map Generation.
@@ -472,10 +472,12 @@ again. Tracks outside the current block are gray, without becoming hidden in the
 editor. Command-arrow navigates blocks; each block receives the configured
 Time-Lapse motion duration. Each member retains its own clock and route timeline.
 
-Stage statistics always combine every non-hidden member of the entire Stage,
+Stage statistics combine the members of the entire Stage with both Show and Count checked,
 not only the current block. **Include hidden tracks in slideshow** defaults off:
 hidden tracks and reliably associated media are omitted, including all-hidden
 stages. When included, hidden routes stay gray and do not enter the totals.
+Shown tracks with Count unchecked still play normally and use dashed routes
+in their transportation color; their distance does not increase journey totals.
 
 Media is first matched to individual track time ranges. Remaining same-date
 media before the earliest track start, after the latest end, or between tracks
@@ -494,6 +496,15 @@ date was collected into a date section; the new generator explicitly separates
 track, before/after/between, adjacent-day and leftover media. **Review Control
 File Updates** previews conversion to the new shared-stage structure before
 changing an existing file. Playback never silently sorts authored rows.
+
+The Control File editor's **Track** column shows each assigned track's ID,
+name, and hidden status. **All Tracks** is the default; **Visible Tracks Only**
+filters the editor without changing the saved file. Hiding a track in the
+Track Editor does not remove its photos from the Control File. **Include hidden
+tracks in slideshow** controls playback separately and does not re-enable
+rows explicitly disabled in the Control File. To clean up duplicate date
+headers from earlier imports, use **Remove Redundant Date Rows…** in
+**Review Control File Updates**. That action does not prepare maps.
 
 If a generated shared-stage block is missing route entries for a visible member,
 Start opens **Review Control File Updates** rather than silently parking its
@@ -700,6 +711,8 @@ Media viewer window:
 - Arrow keys move backward and forward.
 - `i` toggles the information overlay.
 - `h` toggles help.
+- `f` reveals and selects the current file in Finder.
+- Right-click a photo or video to see the available commands and shortcuts.
 - `s` toggles sorting between filename and creation date.
 - `q` closes the viewer.
 
@@ -826,8 +839,8 @@ cell or the search field, `h` remains ordinary text input.
 `#Track: internal_id=9`. It selects the active track within a shared stage map
 and the context for following media; it does not display a second map.
 `internal_id` is the permanent track identifier stored in the GPX extensions,
-unique within that document. It is not the table row, editable Track Number,
-Stage number, or displayed Track ID such as `7c`. Sorting, hiding, and
+unique within that document. It is not the table row, editable Sort Order,
+Stage Number, or displayed Track ID such as `7c`. Sorting, hiding, and
 renumbering do not change it, and deleted IDs are not reused for other tracks.
 Normally leave these generated values unchanged and use **Track Table &
 Editor** to change stages or visible numbers.
@@ -881,9 +894,16 @@ Rows can be:
 - `VID`: video clip.
 - `MAP`: overview map.
 - `TRK`: track map.
-- `BEF`: map for media assigned to the day before a stage.
-- `AFT`: map for media assigned to the day after a stage.
+- `BEF` / `AFT`: legacy maps for media before or after a stage.
+- `CTX`: member of a shared stage, identified by its stable internal track ID.
 - `DAT`: date section row.
+
+When you open an older list with **Control File > Edit Control File**, myCamino
+checks for redundant track-context rows in the background. The status at the
+bottom of the editor explains if the check is waiting or cannot proceed. Safe
+changes open **Review Control File Updates**. **Cancel** leaves the list unchanged.
+Rows needed for authored timing or map coverage stay in place. New lists
+use a plain `#Track: internal_id=N` once for each member in a playback block.
 
 Table features:
 
@@ -1197,25 +1217,110 @@ The Start Slide Show section contains:
   date. Shadow color is configurable and defaults to black. Apply changes the
   active slide show immediately, and `c` cycles Full, Off, and Simple for the
   presentation header only.
-- **Adventure > PDF Summary** creates a printable track report, optionally with
-  overview and individual track maps and elevation profiles. Its options open
-  immediately while any missing track calculations finish in the background.
-  Visible, All, or Selected applies to the entire report. Hidden tracks use gray
-  text and orange overview routes, and are excluded from totals and averages.
+- **Adventure > Diary Export…** combines **Overview** (table and/or map),
+  **Stage maps and statistics**, **Photos**, and **Diary**. Enabling a section shows its
+  options. Choose **PDF** for a fixed layout or **Word** for
+  editable headings and tables and individually replaceable maps and photos.
+  **Help** explains the export controls; the circled **i** next to **Diary**
+  explains how to prepare a Word diary. The gear opens **Diary Export** settings.
+  New Adventures with tracks default to the summary table, overview map, and
+  individual stage maps and statistics, with both elevation profile options on.
+  Saved report choices are kept. Photo DPI defaults to **200** in either
+  format. Set the photo, document/profile and map resolution separately for
+  the current report.
+  **Work offline** uses saved map backgrounds, compatible cached tiles, and
+  saved checkpoint information without requesting tiles, place names, or weather.
+  If a required tile is missing or needs revalidation, **Resume Online** resumes
+  at that map without rebuilding completed pages. An online export that loses
+  connectivity resumes automatically once the connection returns. Cancel leaves
+  the previous report untouched.
+  In **Settings > Map Service**, Interactive and PDF / Word can inherit the
+  slideshow provider and style, or use their own. The shared tile cache keeps
+  styles separate and obeys the provider's HTTP revalidation rules. Compatible
+  Geoapify report backgrounds are also kept in the Adventure as dated map
+  snapshots. Clearing tiles does not remove snapshots. In Export, **Refresh
+  Map Snapshots…** updates only the selected report views; it does not change
+  slideshow maps or existing reports.
+  The progress bar covers photo checks, page layout, checkpoints, report
+  writing, and saving. **Split large files** is remembered for each Adventure:
+  **Ask** (default), **Always**, or **Never**. Splitting applies only to Word
+  reports above 1,000 selected photo rows when the stages can be kept together.
+  myCamino asks about splitting and replacing an existing report before checking
+  image files or maps. It estimates the volume count from the control file; the
+  final count may be smaller if some photos are unavailable.
+  Photo preparation checks readability at export resolution and keeps those
+  print images for PDF or Word. Repeat exports reuse compatible print images
+  and cached dimensions for unchanged photos. New, changed, or evicted images
+  are prepared when needed; unreadable photos are listed before writing begins.
+  **All Shown**, **Selected Tracks**, or **Stage Numbers** such as `2, 5-7, 11`
+  apply to all enabled sections. Hidden tracks and their linked photos are
+  omitted. Shown non-counting tracks keep their pages and photos, with gray
+  table text, dashed routes, and no contribution to totals or averages.
   The summary has one Track ID column, not separate Stage and ID columns. IDs
-  such as 3b retain their suffix even when only that track is exported. Break
+  such as 3b retain their suffix even when only that track and its photos are
+  exported. The overview comes first, then the selected tracks in table order,
+  with each Stage map followed by its photos in control-file order. A Stage
+  appears only once in the Word contents, not again on its photo pages.
+  Independent date blocks from the control file are separate chapters headed
+  only by their date. A date row inside a track context does not move its photos
+  out of the stage. To include independent dates when exporting selected tracks
+  or stage numbers, enable **Include independent date chapters**.
+  In **Diary**, choose a Word file and review the proposed destinations for its
+  opening text and stage entries. Text before the first heading appears just
+  after the Word table of contents, without an added heading; in PDF it appears
+  at the beginning of the report.
+  Stage entries begin with Heading 1 or a bold dated or numbered line. The review table follows report
+  order, with bold chapter headings and indented diary rows. Drag diary rows
+  onto a chapter or between other rows, or use **Cut** and **Paste**. **Skip**
+  moves a row to the not-included section. A dated entry stays
+  between its neighboring matched stages when the dates and report order agree.
+  For a stage with multiple tracks, type its full Track ID in the Word heading,
+  for example `Etappe 30c, 17.7.2021`. If a heading has multiple stage references,
+  the last one determines the match. The displayed diary heading keeps only that
+  reference and omits the letter; track headings still show their full IDs and dates.
+  If only `Etappe 30` is given and more than
+  one track matches the date, **Review assignments** lists the candidates next
+  to the relevant chapters. The button above the table jumps to pending rows. Use
+  **Choose Track** or move the row to a chapter; unresolved rows are not exported.
+  A diary-only date chapter uses its original diary headline as Heading 1.
+  When a date chapter contains both diary text and Slideshow photos, it uses
+  one Heading 1: the first diary title, prefixed with the date only if needed.
+  Other diary titles retain their original text and list numbers as Heading 2
+  in Word. Unmatched sections follow diary order by default. The diary appears after the
+  first stage map and before the photos. Its own pictures keep their
+  orientation and appear in equal-height rows of up to three above the text.
+  In a new report, a track chapter with no separate photo pages can use spare
+  space to enlarge its diary pictures. If needed, the first picture appears
+  alone above the text and the others below. This never requires an extra page.
+  **Insert into Existing Word Report…** adds the diary to a new copy of a
+  finished report without rebuilding its maps or photos. The preview shows
+  changed track numbers and lets you resolve ambiguous matches. Existing
+  chapter headings and numbers are kept, except that a clearly identified
+  photo-only date heading can be combined with its new diary title. To refresh existing diary
+  sections in place, enable replacement in the review. This reimports only
+  the confirmed sections and replaces any manual edits inside them.
+  Word reports include an automatic contents page with dotted leaders and both
+  heading levels. If Word does not refresh it automatically, use **Update Table
+  of Contents > Update entire table** to calculate page numbers. Updating only
+  page numbers does not rebuild the entries. Word keeps each photo mosaic row
+  together and fits it under the diary text when there is room. To fix older
+  anchored mosaics and the contents without replacing diary text, start a
+  diary merge, skip the diary sections, and choose **Refresh in Copy**.
+  Page numbers and the small stage header are on by default. The Adventure
+  name appears once unless its repeated header is enabled. Break
   detection defaults to stationary periods longer than 20 minutes, adjustable
-  under PDF Export. Older saved 30-minute defaults adopt 20 minutes; other custom
+  under Diary Export. Older saved 30-minute defaults adopt 20 minutes; other custom
   thresholds remain unchanged.
-  Export opens the completed PDF in your default viewer and offers Open PDF and
-  Show in Finder. The Advanced Interface also retains its PDF Summary button.
-  **Checkpoint details (this PDF only)** starts with your global PDF settings.
+  Export opens the completed report in your default application and offers
+  **Open Report** and **Show in Finder**. The Advanced Interface also has an
+  **Export** button. Both formats use the same Diary Export and map settings.
+  **Checkpoint details (this report only)** starts with those global settings.
   Independently choose whether to include checkpoints, checkpoint names, and
   checkpoint weather, and whether to retrieve missing names or missing weather.
   Turning retrieval off still reuses compatible existing sidecars. These choices
   do not alter Adventure settings or grant weather consent; lookups follow the
   existing place-name and Open-Meteo settings. Adventure exports share one
-  checkpoint cache in `.mycamino/pdf-checkpoints.json`, regardless of the PDF's
+  checkpoint cache in `.mycamino/pdf-checkpoints.json`, regardless of the report's
   name or destination. Earlier report checkpoint sidecars in the Adventure are
   imported automatically and left intact. Old checkpoints remain reusable after
   changing break detection or marker spacing: names within 1 km, weather within
@@ -1235,6 +1340,14 @@ The Start Slide Show section contains:
   access or credential rejections stop immediately. Cancel interrupts retry
   waits. An unsuccessful export preserves the previous PDF and successfully
   cached tiles, so the next export needs only the tiles still missing.
+  For a photo-only report, enable just **Photos**, even without a GPX. If photos do
+  not have an assigned stage, enable **Include photos without an assigned
+  stage**. Repeated photos are kept; videos and disabled media rows are skipped.
+  Photos are balanced across each stage's pages up to the configured maximum,
+  with thin white borders and no crops. You can review missing photos before
+  continuing. With more than 1,000 selected photo rows, Word offers numbered
+  volumes or one document. Stage contents stay together and the overview
+  appears only in the first volume.
 - Quit: auto-save pending Adventure changes and close the main GUI.
 
 The control-file editor also offers **Start Slide Show Here** in the
@@ -1414,7 +1527,13 @@ already reached the final track time but later-dated media remain in the stage,
 the marker stays at the endpoint while the analog clock advances to the capture
 time and date of each displayed medium.
 
-Adjacent-day sections are static in Time-Lapse mode. The related stage map is
+In new shared-stage lists, media plays in control-file order. A timestamp before
+the track holds the walker before it starts; a later timestamp holds it at the
+end. A missing time does not advance it, and out-of-order media cannot move it
+backward. `#IGNORE_TIME`, `#SET_TIME`, and `#SET_DATE` still steer motion
+without changing the media clock, map coverage, or the track that owns a row.
+
+Legacy adjacent-day map sections are static in Time-Lapse mode. The related stage map is
 shown first with **Day before** or **Day after** in the second header line,
 where the normal track length and duration would appear. If the clock is
 visible, media-only stage headers also omit their separate date line because
@@ -1471,7 +1590,7 @@ The DMG also contains `myCamino GPX Editor.app`. Start it by clicking the
 **myCamino GPX Editor** icon in Applications. This is the same GPX editor
 that opens from Add & Edit Tracks, but it can also be launched directly for GPX
 work that is not part of a slide-show project. Its gear button edits GPX
-processing, PDF export, and map-service settings. Standalone settings are kept
+Processing, Diary Export, and Map Service settings. Standalone settings are kept
 for future sessions; when opened from an Adventure, they are auto-saved in that
 Adventure instead.
 
@@ -1483,32 +1602,32 @@ row in place. Duplicated tracks are inserted together after the last selected
 row and receive unique copy names. Every ordering, visibility, duplication,
 join, and deletion operation can be undone with the editor's Undo command.
 
-**Renumber…** offers Track Numbers or Stage Numbers for Selected or All tracks,
+**Renumber…** offers Sort Order or Stage Number for Selected or All tracks,
 with **Action: Assign Numbers / Clear Numbers**, an Include Hidden choice and
 a first number for assignment. Blank uses the preceding participating row's
-number plus one. Clearing also offers **Both Track and Stage Numbers** and
+number plus one. Clearing also offers **Both Sort Order and Stage Number** and
 disables the first-number field. Review the preview before applying; numbers
 already used outside the chosen scope are blocked. Stage renumbering gives each
 participating track its own stage. To group tracks deliberately, edit their
-**Stage** cells to the same number instead.
+**Stage Number** cells to the same number instead.
 
-Track Number is an editable ordering label, separate from the permanent internal
+Sort Order is an editable ordering label, separate from the permanent internal
 identity. Tracks sharing Stage 3 have derived
 IDs `3a`, `3b`, and so on, continuing with `3aa` after `3z`. Hidden tracks count
 when assigning these IDs; sorting and exporting subsets do not renumber them.
-Suffixes follow visible Track Number order, then unnumbered tracks in permanent
+Suffixes follow Sort Order, then unnumbered tracks in permanent
 identity order. Changing visible numbers does not automatically reorder the table.
 PDF titles and the Track column always use the full Track ID, even when the
 report contains only one member of a multi-track Stage. Grouping does not join
 the underlying GPX tracks; slideshow blocks share maps and whole-stage statistics.
-Track Number, Stage and Type changes do not rename assets or rewrite control rows.
+Sort Order, Stage Number and Type changes do not rename assets or rewrite control rows.
 Permanent internal IDs survive Save, restart and recovery; deleted IDs are never
 assigned to a different track. Importing or duplicating tracks allocates fresh IDs.
 
 **Invert Selection** selects all currently unselected tracks, including hidden
 tracks, and deselects the others. Use **Renumber… > Clear Numbers** to remove
-Track Numbers, Stage Numbers, or both for the chosen scope. You can also clear
-an individual Stage cell. Cleared numbers
+Sort Order, Stage Number, or both for the chosen scope. You can also clear
+an individual Stage Number cell. Cleared numbers
 stay unassigned after saving and reopening; **Renumber…** assigns them again.
 These changes support Undo. Clearing a number does not delete a track or change
 its permanent internal identity, maps, or control-file references. Tracks without
@@ -1527,7 +1646,7 @@ stroke; marked waypoint ranges remain red. Escape cancels a Stage/name/date edit
 Time-Lapse and dual-screen GPS tracking choose their moving symbol by Track Type.
 Settings > Slide Show > Time-Lapse > Marker source can instead select Global
 Override, retaining the earlier global marker choice. PDF pages use matching
-vector type symbols. The PDF Summary gear opens the shared PDF Export settings.
+vector type symbols. The Export gear opens the shared Diary Export settings for both formats.
 
 Managed maps are background-only assets. Old maps with routes baked into their
 pixels, and unsupported formats, are treated as missing and regenerated when

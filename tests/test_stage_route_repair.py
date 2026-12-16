@@ -16,6 +16,23 @@ from slideshow_stages import StageRoutesIncomplete, build_stage_groups, missing_
 
 
 class StageRouteRepairTests(unittest.TestCase):
+    def test_review_restores_missing_hidden_block_without_changing_visible_rows(self):
+        date = "#Datum: Samstag, 04.07.2020"
+        lines = ["#Overviewmap: Trip.png", date, "#Map: visible.png", track_context_line(2), "visible.jpg"]
+        tracks = [
+            geo.TrackInfo(datetime(2020, 6, 1).astimezone(), "hidden.png", 1,
+                          hidden=True, stage_number=1, track_name="Schengen", source_table_position=0),
+            geo.TrackInfo(datetime(2020, 7, 4).astimezone(), "visible.png", 2,
+                          stage_number=2, source_table_position=1),
+        ]
+        summary = geo.TracksSummary("Trip.png", tracks, set(), 1)
+        with patch.object(geo, "_control_track_map_file_exists", return_value=True):
+            plan = geo.analyze_stage_control_updates(Path("/unused"), Path("/unused/show.lst"),
+                geo.parse_control_file_entries(lines), summary, geo.TrackMapReferenceUpdatePlan())
+        self.assertIsNone(plan.warning)
+        replacement = [entry["line"] for entry in plan.stage_replacement_entries]
+        self.assertEqual(replacement, [lines[0], "#Map: hidden.png", track_context_line(1), *lines[1:]])
+
     def setUp(self):
         self.rows = [{"internal_id": identity, "stage_number": 7, "track_id": label,
                       "source_table_position": position, "hidden": False, "track_type": kind,

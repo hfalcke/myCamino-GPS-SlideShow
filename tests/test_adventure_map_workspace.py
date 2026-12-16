@@ -2,6 +2,8 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from adventure_map_workspace import (
     MediaMapItem,
@@ -27,6 +29,33 @@ from adventure_map_workspace import (
 
 
 class AdventureMapWorkspaceTests(unittest.TestCase):
+    def test_control_selection_survives_loading_and_matches_full_path_aliases(self):
+        from cocoa_adventure_map import AdventureMapController
+
+        root = Path("/tmp/adventure")
+        requested = root / "day" / "Caf\N{LATIN SMALL LETTER E WITH ACUTE}.jpg"
+        indexed = root / "day" / "Cafe\N{COMBINING ACUTE ACCENT}.jpg"
+        unrelated = root / "other" / indexed.name
+        no_gps = root / "unlocated.jpg"
+        editor = SimpleNamespace(current_project_dir=root)
+        host = SimpleNamespace(project_directory=root, full_gui_controller=editor, plot_view=Mock(),
+                               selected_media_paths=set(), selected_media_path=None, indexed_media_paths=set())
+        host._match_media_selection_to_index = lambda paths, primary: AdventureMapController._match_media_selection_to_index(host, paths, primary)
+        apply = AdventureMapController.apply_control_media_selection
+        apply(host, editor, [requested, no_gps])
+        self.assertEqual(host.selected_media_paths, {requested, no_gps})
+        self.assertEqual(host.selected_media_path, requested)
+        host.indexed_media_paths = {indexed, unrelated, no_gps}
+        host._match_media_selection_to_index(host.selected_media_paths, host.selected_media_path)
+        self.assertEqual(host.selected_media_paths, {indexed, no_gps})
+        self.assertEqual(host.selected_media_path, indexed)
+        apply(host, SimpleNamespace(current_project_dir=root), [])
+        self.assertEqual(host.selected_media_paths, {indexed, no_gps})
+        apply(host, editor, [])
+        self.assertEqual(host.selected_media_paths, set())
+        self.assertIsNone(host.selected_media_path)
+        self.assertEqual(host.plot_view.setNeedsDisplay_.call_count, 2)
+
     def test_reads_extent_without_decoding_large_map_sidecar(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "overview.json"

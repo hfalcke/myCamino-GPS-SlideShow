@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from GPSTrackShowGUI import (
     GPXTrackerController, missing_control_map_assets, protected_control_map_paths,
-    select_map_repair_numbers,
+    playback_map_repair_target, rebase_map_review_checkpoint, select_map_repair_numbers,
 )
 
 
@@ -38,6 +38,40 @@ class MapRepairWorkflowTests(unittest.TestCase):
         selected, unknown = select_map_repair_numbers(context, [0, 1, 2], {'old.png'})
         self.assertEqual(selected, [0, 1, 2])
         self.assertEqual(unknown, {'old.png'})
+
+    def test_outdated_individual_map_is_mapped_to_reviewed_shared_stage(self):
+        from GetGeoLocations import TrackMapReferenceUpdatePlan, parse_control_file_entries
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "Tour.lst"
+            original = "#Map: 0050_Track.png\n#Track: internal_id=50\n#CONTROL: #PAUSE 3\na.jpg"
+            new = original.replace("0050_Track.png", "stage-abc_Tour.png")
+            path.write_text(original)
+            plan = TrackMapReferenceUpdatePlan(stage_replacement_entries=parse_control_file_entries(new.splitlines()))
+            with patch("GPSTrackShowGUI.analyze_track_map_reference_updates", return_value=plan):
+                result, previous = playback_map_repair_target(
+                    root, path, root / "summary.json", original,
+                    ["0050_Track.png", "0050_Track-timelapse.png"],
+                )
+                self.assertEqual(result, new)
+                self.assertEqual(previous, ("0050_Track.png", "0050_Track-timelapse.png"))
+                self.assertEqual(path.read_text(), original)
+                unchanged, previous = playback_map_repair_target(
+                    root, path, root / "summary.json", original, ["Unrelated-media.png"])
+                self.assertEqual((unchanged, previous), (original, ()))
+
+    def test_map_review_rebases_the_selected_occurrence_not_the_first_matching_photo(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Tour.lst"
+            original = "#Map: old.png\nsame.jpg\n#Map: old.png\nsame.jpg\n"
+            path.write_text("#Map: new.png\nsame.jpg\n#Map: new.png\n#Track: internal_id=1\nsame.jpg\n")
+            position = {"playlist_index": 3, "line_text": "same.jpg", "time_lapse_progress": .25}
+            updated = rebase_map_review_checkpoint(position, original, path)
+            self.assertEqual(updated["playlist_index"], 4)
+            self.assertEqual(updated["time_lapse_progress"], .25)
+            path.write_text("#Map: new.png\nsame.jpg\n")
+            self.assertIsNone(rebase_map_review_checkpoint(position, original, path))
 
     def write_pair(self, directory, name):
         path = directory / name
@@ -74,6 +108,31 @@ class MapRepairWorkflowTests(unittest.TestCase):
             with patch('GPSTrackShowGUI.protected_control_map_paths', side_effect=OSError('unreadable')):
                 self.assertEqual(GPXTrackerController._cleanup_obsolete_track_map_files(controller, context), [])
             self.assertTrue(obsolete.exists())
+
+    def test_cleanup_preserves_unicode_aliases_of_current_and_referenced_maps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            context = self.context(root)
+            maps = Path(context["output_dir"])
+            actual = self.write_pair(maps, "0001_Ko\N{COMBINING DIAERESIS}ln_New.png")
+            legacy = self.write_pair(maps, "0002_Pr u\N{COMBINING DIAERESIS}m_New.png")
+            context["tracks"][0]["track_plot_image_filename"] = "0001_K\N{LATIN SMALL LETTER O WITH DIAERESIS}ln_New.png"
+            (root / "second.lst").write_text("#Map: 0002_Pr \N{LATIN SMALL LETTER U WITH DIAERESIS}m_New.png\n", encoding="utf-8")
+            controller = SimpleNamespace(control_table_dirty=False)
+            self.assertEqual(GPXTrackerController._cleanup_obsolete_track_map_files(controller, context), [])
+            self.assertTrue(all(path.is_file() and path.with_suffix(".json").is_file() for path in (actual, legacy)))
+            self.assertEqual(select_map_repair_numbers(context, [0, 1], {actual.name}), ([1], set()))
+
+    def test_pdf_dpi_is_not_a_slideshow_map_or_summary_dependency(self):
+        from adventure_parameters import default_parameters
+
+        before = default_parameters()
+        after = dict(before, **{"pdf.map_dpi": 1200, "pdf.document_dpi": 300})
+        for variant in ("standard", "time-lapse", "overview"):
+            method = GPXTrackerController._track_map_parameter_signature
+            self.assertEqual(method(None, variant, before), method(None, variant, after))
+        method = GPXTrackerController._track_summary_parameter_signature
+        self.assertEqual(method(None, before), method(None, after))
 
     def test_media_cleanup_also_preserves_authored_map_pairs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -114,6 +173,8 @@ class MapRepairWorkflowTests(unittest.TestCase):
         plan = SimpleNamespace(media_map_specs=[], overview_name='New.png')
 
         def render(_context, **kwargs):
+            if not kwargs['selected_track_numbers']:
+                return {'created_paths': []}
             if renderer_error:
                 raise RuntimeError('provider unavailable')
             if unresolved:
@@ -174,6 +235,71 @@ class MapRepairWorkflowTests(unittest.TestCase):
             self.assertEqual(result['failures'][0]['error'], 'provider unavailable')
             self.assertFalse(result['control_review_required'])
 
+    def test_prepares_and_validates_replacement_names_before_review(self):
+        from map_overlay import MAP_CONTENT_VERSION
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            context = self.context(root)
+            maps = Path(context["output_dir"])
+            control = root / "trip.lst"
+            old = "0001_Stage_New.png"
+            new = "stage-new.png"
+            route = "#Track: internal_id=1\na.jpg"
+            original = f"#Map: {old}\n{route}"
+            replacement = f"#Map: {new}\n{route}"
+            control.write_text(original)
+            track = context["tracks"][0]
+            track.update(internal_id=1, stage_number=9)
+            track_data = maps / track["track_data_sidecar"]
+            track_data.parent.mkdir()
+            track_data.write_text(json.dumps({"track_data_fingerprint": "data"}))
+            summary_path = Path(context["table_json_path"])
+            summary_path.write_text("{}")
+            gpx = root / "tracks.gpx"
+            gpx.write_text("<gpx/>")
+            controller = SimpleNamespace(current_project_dir=root, control_table_dirty=False,
+                parameters={"maps.output_provider": "geoapify", "locations.reuse_radius_m": 100},
+                _current_project_name=lambda: "New", _uses_media_only_maps=lambda: False,
+                _current_single_gpx_path=lambda: gpx, _plot_common_options=lambda *a: {},
+                _track_map_parameter_signature=lambda *a: {}, _track_map_update_numbers=Mock(return_value=[1, 2]),
+                _media_map_options=lambda: {}, _use_track_order=lambda: False)
+            reconcile = SimpleNamespace(reused=[], repaired=[], substantive_parameter_changes=[], ambiguous=[])
+            names = (new, "stage-new-timelapse.png")
+            plan = SimpleNamespace(media_map_specs=[], stage_map_specs=[{"filename": new}], overview_name="New.png")
+
+            def render(_plan, _control, options, **kwargs):
+                self.assertEqual(options["requested_filenames"], set(names))
+                self.assertTrue(options["playback_repair"])
+                paths = []
+                for name in names:
+                    image = maps / name
+                    image.write_bytes(b"map")
+                    image.with_suffix(".json").write_text(json.dumps({
+                        "map_content_version": MAP_CONTENT_VERSION, "background_only": True, "stage_plan_version": 1,
+                        "stage_members": [track], "stage_included_member_ids": [1],
+                    }))
+                    paths.append(image)
+                return paths
+
+            with patch("GPSTrackShowGUI.prepare_with_options", return_value=context), \
+                 patch("GPSTrackShowGUI.reconcile_track_sidecars", return_value=reconcile), \
+                 patch("GPSTrackShowGUI.relink_numbered_track_assets") as relink, \
+                 patch("GPSTrackShowGUI.execute_map_variants_from_context", return_value={}) as execute, \
+                 patch("GPSTrackShowGUI.playback_map_repair_target", return_value=(replacement, (old,))), \
+                 patch("GPSTrackShowGUI.project_map_plan_from_sidecars", return_value=plan) as build, \
+                 patch("GPSTrackShowGUI.render_project_map_plan", side_effect=render):
+                result = GPXTrackerController._generate_missing_project_maps_worker(
+                    controller, project_dir=root, control_path=control, cancel_event=threading.Event(),
+                    required_map_names=[old, "0001_Stage_New-timelapse.png"])
+            self.assertTrue(result["control_review_required"] and result["map_reference_repair"])
+            self.assertEqual(result["failures"], [])
+            self.assertEqual(result["created_count"], 2)
+            self.assertEqual(build.call_args.kwargs["authored_control_text"], replacement)
+            self.assertEqual(control.read_text(), original)
+            execute.assert_called_once_with(context, selected_track_numbers=[])
+            relink.assert_not_called()
+
     def test_completion_retains_launch_request_until_reference_review_is_applied(self):
         with tempfile.TemporaryDirectory() as directory:
             control = Path(directory) / 'trip.lst'
@@ -192,6 +318,16 @@ class MapRepairWorkflowTests(unittest.TestCase):
             controller.performSelector_withObject_afterDelay_.assert_not_called()
             controller.start_async_project_status_refresh.assert_called_once()
             self.assertIn('Review Control File Updates', controller.set_status.call_args.args[0])
+
+    def test_map_reference_review_enables_track_map_updates_without_import_scan(self):
+        request = dict(awaiting_review=True, map_reference_repair=True, time_lapse=True)
+        controller = SimpleNamespace(pending_control_update_after_status=[],
+            pending_slideshow_after_map_generation=request,
+            _start_control_file_update_analysis=Mock(return_value=True))
+        with patch('GPSTrackShowGUI.confirm_alert', return_value=True):
+            GPXTrackerController.offerControlUpdateAfterMaps_.callable(controller, None)
+        controller._start_control_file_update_analysis.assert_called_once_with(paths=[], imported_paths=None)
+        self.assertIs(controller.pending_slideshow_after_map_generation, request)
 
     def test_successful_map_preparation_automatically_resumes_original_launch(self):
         request = dict(time_lapse=False, continue_previous=True, transient_resume_position={'row': 12})
@@ -212,11 +348,15 @@ class MapRepairWorkflowTests(unittest.TestCase):
     def test_applying_reference_review_resumes_waiting_slideshow(self):
         controller = SimpleNamespace(
             geolocations_mode='media_update_commit', control_file_update_result=None,
+            _install_committed_control_rows=Mock(),
             _control_file_path=lambda: None, refresh_media_summary=Mock(), refresh_control_file_display=Mock(),
             _finish_geolocations_run=Mock(), start_async_project_status_refresh=Mock(),
             pending_slideshow_after_map_generation={'awaiting_review': True},
             performSelector_withObject_afterDelay_=Mock())
         GPXTrackerController.geoLocationsRunFinished_.callable(controller, 'success')
+        controller._install_committed_control_rows.assert_called_once_with()
+        controller.refresh_control_file_display.assert_not_called()
+        controller.refresh_media_summary.assert_not_called()
         controller.performSelector_withObject_afterDelay_.assert_called_once_with('resumeSlideShowAfterMaps:', None, 0.0)
 
     def test_partial_map_failure_retains_work_but_never_launches_or_retries_automatically(self):

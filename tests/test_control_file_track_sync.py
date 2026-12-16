@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from GetGeoLocations import (
     PhotoRecord,
@@ -35,7 +35,6 @@ from GPSTrackShowGUI import (
     compact_weather_summary,
     control_table_recovery_path,
     display_control_row_type,
-    media_viewer_control_row_index,
     next_control_table_search_position,
     parse_slideshow_control_line,
     required_main_window_height,
@@ -51,6 +50,70 @@ from GPSTrackShowGUI import (
 
 
 class ControlFileTrackSyncTests(unittest.TestCase):
+    def test_track_labels_and_visibility_filter_do_not_edit_control_rows(self):
+        from GPXEditor import TrackRecord, qname
+        import xml.etree.ElementTree as ET
+
+        track = TrackRecord(18, ET.Element(qname("trk")))
+        track.set_stage_number(14)
+        track.set_hidden(True)
+        lines = ["#Map: stage.png", "#Track: internal_id=18", "#Datum: Montag, 01.06.2020",
+                 "photo.jpg", "#MediaMap: other.png", "independent.jpg"]
+        rows = [parse_slideshow_control_line(line) for line in lines]
+        controller = SimpleNamespace(control_table_rows=rows, control_table_filter_key="media",
+                                     control_table_visible_tracks_only=True,
+                                     gpx_editor_controller=SimpleNamespace(tracks=[track]))
+        controller._refresh_control_track_ownership = lambda: GPXTrackerController._refresh_control_track_ownership(controller)
+        GPXTrackerController._rebuild_control_table_view_index(controller)
+        self.assertEqual(controller.control_table_hidden_track_rows, {1, 3})
+        self.assertTrue(controller.control_table_track_labels[3].endswith("Hidden track"))
+        self.assertEqual(controller.control_table_view_model_indexes, [5])
+        track.set_hidden(False)
+        GPXTrackerController._rebuild_control_table_view_index(controller)
+        self.assertEqual(controller.control_table_view_model_indexes, [3, 5])
+        self.assertFalse(controller.control_table_track_labels[3].endswith("Hidden track"))
+        self.assertEqual([row["disabled"] for row in rows], [False] * len(lines))
+
+    def test_reload_suppresses_row_selection_notifications(self):
+        table = Mock()
+        controller = SimpleNamespace(control_table_view=table, control_table_programmatic_selection=False,
+                                     _selected_control_table_indexes=lambda: [2], _rebuild_control_table_view_index=Mock(),
+                                     _select_control_table_indexes=Mock(), _refresh_control_table_search=Mock())
+        table.reloadData.side_effect = lambda: self.assertTrue(controller.control_table_programmatic_selection)
+        controller._select_control_table_indexes.side_effect = lambda indexes: self.assertTrue(
+            controller.control_table_programmatic_selection)
+        GPXTrackerController._reload_control_table(controller)
+        controller._select_control_table_indexes.assert_called_once_with([2])
+        self.assertFalse(controller.control_table_programmatic_selection)
+
+    def test_control_selection_publishes_only_media_from_the_active_file(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            active = root / "show.lst"
+            rows = [
+                {"type": "IMG", "name": "a.jpg"},
+                {"type": "CTL", "name": "not-media"},
+                {"type": "MAP", "name": "stage.png"},
+                {"type": "VID", "name": "b.mov"},
+                {"type": "IMG", "name": "a.jpg"},
+                {"type": "IMG", "name": ""},
+            ]
+            host = Mock()
+            controller = SimpleNamespace(
+                adventure_map_host=host, control_table_path=active, control_table_rows=rows,
+                _control_file_path=lambda: active, _selected_control_table_indexes=Mock(return_value=list(range(len(rows)))),
+                resolve_control_row_path=lambda row: root / row["name"] if row["name"] else None,
+            )
+            publish = GPXTrackerController._publish_control_media_selection
+            publish(controller)
+            host.apply_control_media_selection.assert_called_once_with(controller, [(root / "a.jpg").resolve(), (root / "b.mov").resolve()])
+            controller._selected_control_table_indexes.return_value = [1, 2]
+            publish(controller)
+            host.apply_control_media_selection.assert_called_with(controller, [])
+            controller.control_table_path = root / "another.lst"
+            publish(controller)
+            self.assertEqual(host.apply_control_media_selection.call_count, 2)
+
     def test_following_selection_jumps_only_for_one_different_row(self):
         self.assertEqual(
             control_table_follow_selection_action(False, [4], 3),
@@ -287,6 +350,7 @@ class ControlFileTrackSyncTests(unittest.TestCase):
                 control_table_rows=rows,
                 control_table_preview_cache=preview_cache,
                 _show_control_table_window=lambda requested: raised.append(Path(requested)),
+                _queue_open_control_simplification=lambda lines: self.assertEqual(list(lines), []),
             )
             result = GPXTrackerController.load_slideshow_control_file(controller, path)
             self.assertTrue(result)
@@ -343,12 +407,6 @@ class ControlFileTrackSyncTests(unittest.TestCase):
         self.assertEqual(next_control_table_search_position(-1, 4, -1), 3)
         self.assertEqual(next_control_table_search_position(3, 4, 1), 0)
         self.assertEqual(next_control_table_search_position(0, 4, -1), 3)
-
-    def test_media_viewer_maps_visible_item_back_to_control_row(self):
-        items = [{"index": 7}, {"index": 12}]
-        self.assertEqual(media_viewer_control_row_index("control", items, 1), 12)
-        self.assertIsNone(media_viewer_control_row_index("project", items, 1))
-        self.assertIsNone(media_viewer_control_row_index("control", items, 3))
 
     def test_media_viewer_formats_compact_weather_summary(self):
         metadata = {"weather": {"values": {
